@@ -140,6 +140,7 @@ class PlayerResponse(BaseModel):
     nextTurnIn: float = 0.0
     mice: list[Mouse] = Field(default_factory=list)
     enemy: list[EnemyMouse] = Field(default_factory=list)
+    evacuationCells: list[list[int]] = Field(default_factory=list)
     cells: list[list[int]] = Field(default_factory=list)
     walls: list[list[int]] = Field(default_factory=list)
     coins: list[list[int]] = Field(default_factory=list)
@@ -152,6 +153,7 @@ class PlayerResponse(BaseModel):
     @field_validator(
         "mice",
         "enemy",
+        "evacuationCells",
         "cells",
         "walls",
         "coins",
@@ -165,6 +167,16 @@ class PlayerResponse(BaseModel):
     @classmethod
     def _none_to_empty_list(cls, v: object) -> object:
         return [] if v is None else v
+
+    def evacuated_ids(self) -> set[str]:
+        """moves.alive is sampled before evacuation, mice after evacuation."""
+        survivors = {m.id for m in self.mice}
+        return {
+            mv.mouseId for mv in self.moves
+            if mv.alive and mv.mouseId not in survivors
+            and mv.action != "recall" and mv.reason not in ("recalled", "dead", "invalid")
+            and "alive" in mv.model_fields_set
+        }
 
 
 class CommandMouse(BaseModel):
