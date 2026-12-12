@@ -405,7 +405,7 @@ class WorldMemory:
                         or tpos in self.ball_danger_cells
                         or any(self._same_ball_corridor(bp, bf, tpos, bf) for bp, bf in visible_ball_corridors)
                     )
-                    if self.delivery_mode and mv.alive:
+                    if self.delivery_mode and mv.alive and hp_drop != 75 and mv.mouseId not in ball_event_mice:
                         # A surviving ball strike doesn't truncate movement.
                         is_ball_hit = False
                     if is_ball_hit:
@@ -659,6 +659,19 @@ class WorldMemory:
 
         # 9. Update persistent loot memory for currently visible cells.
         self._update_loot(state)
+
+        # A visible ball proves absence of static traps only along its
+        # contiguous known lane. Its current sweep remains dangerous.
+        if self.delivery_mode:
+            for ball in state.traps:
+                if ball.type != "ball":
+                    continue
+                dx, dy = dir_vec(ball.facing, self.y_up_sign)
+                for sign in (-1, 1):
+                    p = ball.pos
+                    while p in self.walkable_cells:
+                        self._mark_verified_safe(p)
+                        p = p[0] + sign * dx, p[1] + sign * dy
 
         # 10. Predict rolling ball trajectories (corridor to wall + >= 2 bounce cells).
         self._predict_balls(state)
@@ -1426,6 +1439,18 @@ class WorldMemory:
         # Mark corridor ahead to nearest wall (+ bounce) at speed=6 as lethal for current & next turn.
         for tb in self.tracked_balls:
             is_visible_now = tb.last_seen_turn == cur_turn
+            if is_visible_now:
+                # Official rule: stationary traps never spawn on a rolling ball's wall-to-wall ray
+                self._mark_verified_safe(tb.pos)
+                for ray_dir in (tb.facing, opposite_facing(tb.facing)):
+                    rx, ry = dir_vec(ray_dir, self.y_up_sign)
+                    cur_r = tb.pos
+                    for _ in range(24):
+                        nxt_r = (cur_r[0] + rx, cur_r[1] + ry)
+                        if nxt_r in self.walls or nxt_r in self.border_cells or nxt_r not in self.walkable_cells:
+                            break
+                        self._mark_verified_safe(nxt_r)
+                        cur_r = nxt_r
             steps_min = max(12, tb.speed * 2) if is_visible_now else max(6, tb.speed)
             self._simulate_ball_corridor_and_bounce(
                 tb.pos,
