@@ -161,18 +161,32 @@ class HuntTests(unittest.TestCase):
             self.assertTrue(any(c.target for c in cmd.mice))
         self.assertLess(max(elapsed), 40)
 
-    def test_carrier_evacuates_with_4_coins_or_endgame(self):
+    def test_pure_hunt_ignores_exit_splits_packs_and_keeps_heal_cheese(self):
+        # 1) Pure hunt: mouse with 5 coins near evacuationCells ignores exit and keeps hunting
         bot = HuntStrategy()
-        state = arena([mouse(0, 52, 50, pocket={"coins": 4})], [], evacuationCells=[[56, 50]])
+        state = arena([mouse(0, 50, 50, pocket={"coins": 5})], [enemy(55, 50, hp=50)], evacuationCells=[[49, 50]])
         cmd = bot.decide(state)
-        self.assertIsNotNone(cmd.mice[0].path)
-        self.assertEqual(cmd.mice[0].path[-1], [56, 50])
+        self.assertEqual(cmd.mice[0].target, "e")
 
-        # Endgame evacuation with 1 coin when <= dist/speed + 15 turns left
-        bot_end = HuntStrategy()
-        state_end = arena([mouse(0, 52, 50, pocket={"coins": 1})], [], evacuationCells=[[56, 50]])
-        cmd_end = bot_end.decide(state_end, turns_remaining_hint=12)
-        self.assertEqual(cmd_end.mice[0].path[-1], [56, 50])
+        # 2) Hurt mouse (hp=50) with 1 cheese does not burn last cheese to boost-dash a 0-coin target
+        bot_b = HuntStrategy()
+        hurt_boost = mouse(0, 62, 50, "left", hp=50, pocket={"cheese": 1})
+        poor_far = enemy(47, 50, hp=50, pocket={"coins": 0})
+        cmd_b = bot_b.decide(arena([hurt_boost], [poor_far]))
+        self.assertFalse(any(c.boost for c in cmd_b.mice))
+
+        # 3) Two packs split across two separate enemies instead of tunneling on one
+        cells_wide = [(x, y) for x in range(30, 80) for y in range(35, 65)]
+        bot2 = HuntStrategy()
+        mice7 = [mouse(i, 40 + (i % 2) * 30, 50 + (i // 2)) for i in range(7)]
+        e_left = enemy(46, 50, hp=100, dashCooldown=3, seenBy=[str(i) for i in range(7)])
+        e_right = dict(id="e2", position=[66, 50], facing="right", hp=100, dashCooldown=3, seenBy=[str(i) for i in range(7)])
+        cmd2 = bot2.decide(arena(mice7, [e_left, e_right], cells=cells_wide))
+        self.assertEqual(len(cmd2.mice), 7)
+        pack0_targets = {tuple(c.path[-1]) for c in cmd2.mice if c.id in {"0", "2", "4", "6"} and c.path}
+        pack1_targets = {tuple(c.path[-1]) for c in cmd2.mice if c.id in {"1", "3", "5"} and c.path}
+        self.assertTrue(any(p[0] < 55 for p in pack0_targets))
+        self.assertTrue(any(p[0] > 55 for p in pack1_targets))
 
     def test_wall_edge_peek_los_and_poor_dive_blocked(self):
         # Enemy at (48, 50) facing right along wall y=49 peeks around corner from (49, 50) to see (49, 51)

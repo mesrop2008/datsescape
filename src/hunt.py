@@ -152,6 +152,8 @@ class HuntMap(TurnMap):
                     continue
                 if stop in self.next_balls or stop in self.expiring or (stop != m.pos and stop in self.reserved):
                     continue
+                if boost and m.hp <= 50 and m.pocket.cheese <= 1 and e.pocket.coins < 2:
+                    continue
                 counters = {other.facing for other in self.state.enemy if other.id != e.id
                             and other.dashCooldown <= 1 and manhattan(other.pos, stop) <= other.max_threat_range + 1}
                 remaining = m.hp - cur_threat
@@ -231,6 +233,8 @@ class HuntMap(TurnMap):
                     continue
                 if not fog:
                     queue.append((q, steps + 1))
+                if not fog and q in self.world.dead_ends:
+                    continue
                 dx, dy = q[0] - start[0], q[1] - start[1]
                 tangent = side * (rx * dy - ry * dx) / radius
                 score = (2 * tangent + 18 * fog - .6 * steps
@@ -255,13 +259,12 @@ class HuntMap(TurnMap):
         return self.distances[goal]
 
     def route(self, m: Mouse, goal: Coord, point: bool, facing: str | None,
-              evade: bool, sweep: set[Coord], evac: bool = False) -> list[Coord]:
+              evade: bool, sweep: set[Coord]) -> list[Coord]:
         forbidden = self.world.current_wave_spawn_cells if m.id in self.world.left_spawn_mice else ()
         start = m.pos
         dist = self.distance_field(goal)
         danger = start in self.balls or start in self.hot or start in self.next_balls
         fresh = m.id not in self.world.left_spawn_mice
-        allow_goals = self.exits | self.world.evac_cells | {self.center} if evac else set()
         # A local breadth-first search keeps the step limit independent of risk.
         queue = deque([(start, [], 0)])
         costs = {start: 0}
@@ -271,39 +274,35 @@ class HuntMap(TurnMap):
         while queue and time.monotonic() < self.deadline:
             p, route, risk = queue.popleft()
             for q in neighbors(p):
-                if q in forbidden or (q in self.blocked and q not in allow_goals) or q in self.hot or q in self.probing:
+                if q in forbidden or q in self.blocked or q in self.hot or q in self.probing:
                     continue
-                fog = (q not in self.floor) and (q not in allow_goals)
+                fog = q not in self.floor
                 if fog and (not (point or fresh) or not self.unknown(q) or p in self.reserved):
                     continue
                 if m.hp <= 50 and not m.equipment.cap and q in self.world.bags:
                     continue
                 extra = 0.0
-                if q in allow_goals:
-                    extra = 0.0
-                elif q not in self.safe and not danger:
+                if q not in self.safe and not danger:
                     if point or fresh:
                         extra = .3
                     elif m.hp <= 50 and not m.equipment.cap:
                         extra = 200.0
                     else:
                         extra = 30.0
-                if q in dead_ends and not goal_in_dead_end and not evac:
+                if q in dead_ends and not goal_in_dead_end:
                     extra += 45.0
                 cost = risk + 1 + extra
                 if cost >= costs.get(q, math.inf):
                     continue
                 costs[q] = cost
                 candidate = route + [q]
-                if not fog and len(candidate) < m.speed and q not in allow_goals:
+                if not fog and len(candidate) < m.speed:
                     queue.append((q, candidate, cost))
                 if q in self.reserved or q in self.next_balls or q in self.expiring:
                     continue
                 final = vec_to_facing(q[0] - p[0], q[1] - p[1], self.world.y_up_sign)
                 remaining = dist.get(q, 4 + manhattan(q, goal))
                 score = 10 * remaining + cost + 10 * self.world.recent_positions[m.id].count(q)
-                if evac and q in allow_goals:
-                    score -= 200
                 if facing and final == facing:
                     score -= 65
                 for e in self.state.enemy:
@@ -314,13 +313,13 @@ class HuntMap(TurnMap):
                         score += 20
                     if evade and d < 14:
                         score += 12 * (14 - d)
-                if not evac and q in sweep and (m.hp > 50 or m.equipment.cap) and (m.id, q) not in self.world.ignored_bags_by_mouse:
+                if q in sweep and (m.hp > 50 or m.equipment.cap) and (m.id, q) not in self.world.ignored_bags_by_mouse:
                     score -= 280
-                if not evac and q in self.world.cheese and m.pocket.cheese < m.max_cheese:
+                if q in self.world.cheese and m.pocket.cheese < m.max_cheese:
                     score -= 120
-                if not evac and q in self.world.bags and (m.id, q) not in self.world.ignored_bags_by_mouse:
+                if q in self.world.bags and (m.id, q) not in self.world.ignored_bags_by_mouse:
                     score -= 75
-                if not evac and q in self.world.coins and m.pocket.coins < m.max_coins:
+                if q in self.world.coins and m.pocket.coins < m.max_coins:
                     score -= 20
                 if score < best:
                     best, path = score, candidate
@@ -409,18 +408,6 @@ class HuntStrategy:
         ):
             return CommandPlayer(roundId=state.roundId, turnNo=state.turnNo, mice=[], recall=True)
 
-        evac_goals = board.exits or w.evac_cells
-        evac_mice: set[str] = set()
-        if evac_goals:
-            for m in state.mice:
-                if m.id in attacks:
-                    continue
-                d_ev = min(manhattan(m.pos, eg) for eg in evac_goals)
-                if m.pocket.coins >= (6 if m.equipment.belt > 0 else 4) or (
-                    m.pocket.coins >= 1 and turns_left <= d_ev // max(1, m.speed) + 15
-                ):
-                    evac_mice.add(m.id)
-
         sweep = self.pending.intersection(w.bags)
         self.pending = {a.enemy.pos for a in attacks.values()}
         paths = {}
@@ -434,11 +421,28 @@ class HuntStrategy:
             if m.id not in actions and (reflex := board.reflex(m)):
                 actions[m.id] = reflex
 
+        claimed_targets: set[str] = set()
         for g, pack in enumerate(teams):
             point = pack[0]
-            available = [m for m in pack if m.id not in self.rejoin and m.id not in evac_mice]
-            target = min((e for e in state.enemy if e.immunityTurns <= 2),
-                         key=lambda e: 5 * manhattan(point.pos, e.pos) - value(e), default=None)
+            available = [m for m in pack if m.id not in self.rejoin]
+            hunt_pool = [
+                e for e in state.enemy
+                if e.immunityTurns <= 2 and e.pos not in w.blocked_spawn_cells
+            ]
+            target = min(
+                hunt_pool,
+                key=lambda e: (
+                    5 * manhattan(point.pos, e.pos)
+                    - value(e)
+                    + (80 if len(teams) > 1 and e.id in claimed_targets and len(hunt_pool) > 1 else 0)
+                ),
+                default=None,
+            )
+            if target is not None:
+                if len(teams) > 1 and manhattan(point.pos, target.pos) > 28:
+                    target = None
+                else:
+                    claimed_targets.add(target.id)
             nearby = [e for e in state.enemy if manhattan(e.pos, point.pos) <= 16]
             evade = bool(nearby) and (len(available) <= 2 or len(nearby) > len(available))
             if target and not evade:
@@ -469,20 +473,22 @@ class HuntStrategy:
                     pick = min(ready, key=lambda m: (m.facing != f, self.roles[m.id] != "FLANKER",
                                                       manhattan(m.pos, stop)))
                     slots[pick.id] = f
-                    slot_goals[pick.id] = stop
+                    pre_stop = stop[0] - dx, stop[1] - dy
+                    slot_goals[pick.id] = (
+                        pre_stop
+                        if pick.pos != stop and pre_stop in board.floor and pre_stop not in board.blocked
+                        else stop
+                    )
                     ready.remove(pick)
 
             for m in pack:
                 if m.id in actions:
                     continue
                 board.reserved.discard(m.pos)
-                is_evac = m.id in evac_mice and bool(evac_goals)
-                facing = None if is_evac else slots.get(m.id)
+                facing = slots.get(m.id)
                 danger = m.pos in board.balls or m.pos in board.hot or m.pos in board.next_balls
-                regroup = (not is_evac) and (m.id in self.rejoin or manhattan(m.pos, point.pos) > 16)
-                if is_evac:
-                    dest = min(evac_goals, key=lambda eg: manhattan(m.pos, eg))
-                elif regroup:
+                regroup = m.id in self.rejoin or manhattan(m.pos, point.pos) > 16
+                if regroup:
                     dest = min((a.pos for a in state.mice if a.id not in self.rejoin),
                                key=lambda p: manhattan(m.pos, p), default=goal)
                 else:
@@ -493,7 +499,7 @@ class HuntStrategy:
                     actions[m.id] = CommandMouse(id=m.id, facing=facing)
                     board.reserved.add(m.pos)
                     continue
-                path = board.route(m, dest, self.roles[m.id] == "POINT", facing, evade, sweep, evac=is_evac)
+                path = board.route(m, dest, self.roles[m.id] == "POINT", facing, evade, sweep)
                 if path:
                     board.reserved.add(path[-1])
                     if path[-1] not in board.floor:
