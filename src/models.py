@@ -4,11 +4,17 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Coord = tuple[int, int]
 Facing = Literal["up", "down", "left", "right"]
 EquipKind = Literal["boots", "belt", "armor", "cap"]
+BASE_SPEED = 8
+BASE_DASH = 11
+BOOTS_BONUS = 2
+BOOST_BONUS = 3
+MAX_SPEED = BASE_SPEED + BOOTS_BONUS
+MAX_DASH = BASE_DASH + BOOTS_BONUS + BOOST_BONUS
 
 
 def to_coord(pair: list[int] | tuple[int, int]) -> Coord:
@@ -32,11 +38,18 @@ class Mouse(BaseModel):
     position: list[int]
     facing: str = "up"
     hp: int = 100
-    speed: int = 5
+    speed: int = BASE_SPEED
     dashCooldown: int = 0
     immunityTurns: int = 0
     pocket: MousePocket = Field(default_factory=MousePocket)
     equipment: MouseEquipment = Field(default_factory=MouseEquipment)
+
+    @model_validator(mode="after")
+    def infer_missing_speed(self):
+        # The API already includes boots. Only infer their bonus for a missing field.
+        if "speed" not in self.model_fields_set and self.equipment.boots:
+            self.speed = MAX_SPEED
+        return self
 
     @property
     def pos(self) -> Coord:
@@ -52,32 +65,21 @@ class Mouse(BaseModel):
 
     @property
     def dash_range(self) -> int:
-        # Base dash range is 8 steps (+2 with boots).
-        return 8 + (2 if self.equipment.boots > 0 else 0)
+        return BASE_DASH + (BOOTS_BONUS if self.equipment.boots else 0)
 
     @property
     def boosted_dash_range(self) -> int:
-        # Boosted dash range is 11 steps (+2 with boots).
-        return 11 + (2 if self.equipment.boots > 0 else 0)
+        return self.dash_range + BOOST_BONUS
 
 
-class EnemyMouse(BaseModel):
-    id: str
+class EnemyMouse(Mouse):
     teamId: str = ""
-    position: list[int]
-    facing: str = "up"
-    hp: int = 100
-    speed: int = 5
-    dashCooldown: int = 0
-    immunityTurns: int = 0
-    pocket: MousePocket = Field(default_factory=MousePocket)
-    equipment: MouseEquipment = Field(default_factory=MouseEquipment)
     seenBy: list[str] = Field(default_factory=list)
     walked: list[list[int]] = Field(default_factory=list)
 
     @property
-    def pos(self) -> Coord:
-        return to_coord(self.position)
+    def max_dash(self) -> int:
+        return self.boosted_dash_range if self.pocket.cheese else self.dash_range
 
 
 class LootBag(BaseModel):

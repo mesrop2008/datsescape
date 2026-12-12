@@ -9,7 +9,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
-from .models import CommandMouse, CommandPlayer, Coord, EnemyMouse, LootBag, Mouse, PlayerResponse
+from .models import MAX_SPEED, CommandMouse, CommandPlayer, Coord, EnemyMouse, LootBag, Mouse, PlayerResponse
 from .pathfinding import (
     ORTHO_DIRS,
     LocalScanResult,
@@ -355,7 +355,7 @@ def plan_legal_dash(
         return None
 
     dmg = _strike_damage_facings(mouse.facing, enemy.facing)
-    base_max = mouse.dash_range  # 8 + 2*boots
+    base_max = mouse.dash_range
     can_boost = allow_boost and mouse.pocket.cheese >= 1
     max_steps = mouse.boosted_dash_range if can_boost else base_max  # +3 when boosted
 
@@ -813,7 +813,7 @@ class BotStrategy:
             # Enemies with immunityTurns > 0 CANNOT be targeted, but at dashCooldown == 0 can break immunity to hit us!
             if e.dashCooldown > 0:
                 continue
-            max_e_reach = (10 if e.equipment.boots > 0 else 8) + (3 if e.pocket.cheese >= 1 else 0)
+            max_e_reach = e.max_dash
             if manhattan(e.pos, mouse.pos) > max_e_reach + 1:
                 continue
             efx, efy = dir_vec(e.facing, y_sign)
@@ -977,7 +977,7 @@ class BotStrategy:
                 for oe in enemies
                 if oe.id != enemy.id
                 and oe.dashCooldown == 0
-                and manhattan(oe.pos, stop_cell) <= (10 if oe.equipment.boots > 0 else 8) + (3 if oe.pocket.cheese > 0 else 0)
+                and manhattan(oe.pos, stop_cell) <= oe.max_dash
             )
             in_existing_threat_line = 1 if enemy.id in threat_ids else 0
             kills_target = 0 if (enemy.equipment.armor == 0 and dmg >= enemy.hp) else 1
@@ -1100,7 +1100,7 @@ class BotStrategy:
                 third_party_max_dmg = max(0, third_party_max_dmg - 50)
 
             in_brawl = (enemy.id in brawl_ids) or (third_party_ready > 0)
-            e_threat_reach = (10 if enemy.equipment.boots > 0 else 8) + (3 if enemy.pocket.cheese > 0 else 0)
+            e_threat_reach = enemy.max_dash
             threatened_couriers = (
                 [
                     c
@@ -1186,9 +1186,9 @@ class BotStrategy:
                             oe.id != enemy.id
                             and (
                                 manhattan(oe.pos, m.pos)
-                                <= (10 if oe.equipment.boots > 0 else 8) + (3 if oe.pocket.cheese > 0 else 0) + 1
+                                <= oe.max_dash + 1
                                 or manhattan(oe.pos, stop_cell)
-                                <= (10 if oe.equipment.boots > 0 else 8) + (3 if oe.pocket.cheese > 0 else 0) + 1
+                                <= oe.max_dash + 1
                             )
                             for oe in cd1_threat_enemies
                         )
@@ -1200,7 +1200,7 @@ class BotStrategy:
                         for oe in ready_threat_enemies
                         if oe.id != enemy.id
                         and abs(oe.pos[0] - stop_cell[0]) + abs(oe.pos[1] - stop_cell[1])
-                        <= (10 if oe.equipment.boots > 0 else 8) + (3 if oe.pocket.cheese > 0 else 0)
+                        <= oe.max_dash
                     )
                     healthy_bonus = 20.0 if m.hp > 50 else 0.0
                     cand_score = (
@@ -1550,7 +1550,7 @@ class BotStrategy:
                 commands[mouse.id] = CommandMouse(id=mouse.id, heal=1)
                 stationary_ally_cells.add(mouse.pos)
                 reserved_end_cells.add(mouse.pos)
-                for step_idx in range(1, 8):
+                for step_idx in range(1, MAX_SPEED + 1):
                     reserved_steps.add((step_idx, mouse.pos))
 
         # Phase 4-5: Synchronized Focus Fire dashes (strictly against current enemy.position!)
@@ -1598,7 +1598,7 @@ class BotStrategy:
             stop_c = dc.stop_cell
             stationary_ally_cells.add(stop_c)
             reserved_end_cells.add(stop_c)
-            for step_idx in range(1, 8):
+            for step_idx in range(1, MAX_SPEED + 1):
                 cell = dc.path[step_idx - 1] if step_idx - 1 < len(dc.path) else stop_c
                 reserved_steps.add((step_idx, cell))
 
@@ -1636,7 +1636,7 @@ class BotStrategy:
                 commands[mouse.id] = CommandMouse(id=mouse.id, heal=1)
                 stationary_ally_cells.add(mouse.pos)
                 reserved_end_cells.add(mouse.pos)
-                for step_idx in range(1, 8):
+                for step_idx in range(1, MAX_SPEED + 1):
                     reserved_steps.add((step_idx, mouse.pos))
                 continue
             if save_facing is not None:
@@ -1644,7 +1644,7 @@ class BotStrategy:
                 commands[mouse.id] = CommandMouse(id=mouse.id, facing=save_facing)
                 stationary_ally_cells.add(mouse.pos)
                 reserved_end_cells.add(mouse.pos)
-                for step_idx in range(1, 8):
+                for step_idx in range(1, MAX_SPEED + 1):
                     reserved_steps.add((step_idx, mouse.pos))
                 continue
             if threats and best_eff_dmg >= mouse.hp and mouse.dashCooldown == 0:
@@ -1670,7 +1670,7 @@ class BotStrategy:
                     non_volley_positions.discard(mouse.pos)
                     stationary_ally_cells.add(stop_c)
                     reserved_end_cells.add(stop_c)
-                    for step_idx in range(1, 8):
+                    for step_idx in range(1, MAX_SPEED + 1):
                         cell = dp[step_idx - 1] if step_idx - 1 < len(dp) else stop_c
                         reserved_steps.add((step_idx, cell))
                     if d_enemy.equipment.armor == 0 and dmg >= d_enemy.hp:
@@ -1681,7 +1681,7 @@ class BotStrategy:
                 commands[mouse.id] = CommandMouse(id=mouse.id, heal=1)
                 stationary_ally_cells.add(mouse.pos)
                 reserved_end_cells.add(mouse.pos)
-                for step_idx in range(1, 8):
+                for step_idx in range(1, MAX_SPEED + 1):
                     reserved_steps.add((step_idx, mouse.pos))
                 continue
             remaining_mice.append(mouse)
@@ -1794,14 +1794,14 @@ class BotStrategy:
                         commands[mouse.id] = CommandMouse(id=mouse.id, facing=turn_dir)
                         stationary_ally_cells.add(mouse.pos)
                         reserved_end_cells.add(mouse.pos)
-                        for step_idx in range(1, 8):
+                        for step_idx in range(1, MAX_SPEED + 1):
                             reserved_steps.add((step_idx, mouse.pos))
                         continue
                     elif mouse.pos not in reserved_end_cells:
                         commands[mouse.id] = CommandMouse(id=mouse.id)
                         stationary_ally_cells.add(mouse.pos)
                         reserved_end_cells.add(mouse.pos)
-                        for step_idx in range(1, 8):
+                        for step_idx in range(1, MAX_SPEED + 1):
                             reserved_steps.add((step_idx, mouse.pos))
                         continue
 
@@ -2566,7 +2566,7 @@ class BotStrategy:
             # Include immune enemies with dashCooldown == 0 (they can break immunity to dash us this turn)
             ready_threat_near = any(
                 e.dashCooldown == 0
-                and manhattan(mouse.pos, e.pos) <= (10 if e.equipment.boots > 0 else 8) + (3 if e.pocket.cheese > 0 else 0) + 1
+                and manhattan(mouse.pos, e.pos) <= e.max_dash + 1
                 for e in state.enemy
             )
             wants_heal = (
@@ -2589,7 +2589,7 @@ class BotStrategy:
                 stationary_ally_cells.add(mouse.pos)
                 planned_ally_ends.append(mouse.pos)
                 reserved_end_cells.add(mouse.pos)
-                for step_idx in range(1, 8):
+                for step_idx in range(1, MAX_SPEED + 1):
                     reserved_steps.add((step_idx, mouse.pos))
 
         # Phase 4-5: Synchronized Focus Fire dashes (couriers coins>=2 restricted strictly to safe on-path kills)
@@ -2645,7 +2645,7 @@ class BotStrategy:
             stationary_ally_cells.add(stop_c)
             planned_ally_ends.append(stop_c)
             reserved_end_cells.add(stop_c)
-            for step_idx in range(1, 8):
+            for step_idx in range(1, MAX_SPEED + 1):
                 cell = dc.path[step_idx - 1] if step_idx - 1 < len(dc.path) else stop_c
                 reserved_steps.add((step_idx, cell))
 
@@ -2680,7 +2680,7 @@ class BotStrategy:
                 stationary_ally_cells.add(mouse.pos)
                 planned_ally_ends.append(mouse.pos)
                 reserved_end_cells.add(mouse.pos)
-                for step_idx in range(1, 8):
+                for step_idx in range(1, MAX_SPEED + 1):
                     reserved_steps.add((step_idx, mouse.pos))
                 continue
             if save_facing is not None:
@@ -2689,7 +2689,7 @@ class BotStrategy:
                 stationary_ally_cells.add(mouse.pos)
                 planned_ally_ends.append(mouse.pos)
                 reserved_end_cells.add(mouse.pos)
-                for step_idx in range(1, 8):
+                for step_idx in range(1, MAX_SPEED + 1):
                     reserved_steps.add((step_idx, mouse.pos))
                 continue
             if threats and best_eff_dmg >= mouse.hp and mouse.dashCooldown == 0:
@@ -2716,7 +2716,7 @@ class BotStrategy:
                     stationary_ally_cells.add(stop_c)
                     planned_ally_ends.append(stop_c)
                     reserved_end_cells.add(stop_c)
-                    for step_idx in range(1, 8):
+                    for step_idx in range(1, MAX_SPEED + 1):
                         cell = dp[step_idx - 1] if step_idx - 1 < len(dp) else stop_c
                         reserved_steps.add((step_idx, cell))
                     if d_enemy.equipment.armor == 0 and dmg >= d_enemy.hp:
@@ -2728,7 +2728,7 @@ class BotStrategy:
                 stationary_ally_cells.add(mouse.pos)
                 planned_ally_ends.append(mouse.pos)
                 reserved_end_cells.add(mouse.pos)
-                for step_idx in range(1, 8):
+                for step_idx in range(1, MAX_SPEED + 1):
                     reserved_steps.add((step_idx, mouse.pos))
                 continue
             remaining_mice.append(mouse)
@@ -2839,8 +2839,7 @@ class BotStrategy:
                         if e.id not in doomed_enemy_ids
                         and e.dashCooldown <= 1
                         and manhattan(mouse.pos, e.pos)
-                        <= (10 if e.equipment.boots > 0 else 8)
-                        + (3 if e.pocket.cheese > 0 else 0)
+                        <= e.max_dash
                         + (2 if survival_endgame else 0)
                     ]
                     if needs_kite
@@ -2850,7 +2849,7 @@ class BotStrategy:
                     d_ranges_kite = [
                         (
                             e.pos,
-                            (10 if e.equipment.boots > 0 else 8) + (3 if e.pocket.cheese > 0 else 0),
+                            e.max_dash,
                         )
                         for e in cd1_near
                     ]
@@ -3087,7 +3086,7 @@ class BotStrategy:
                         stationary_ally_cells.add(mouse.pos)
                         planned_ally_ends.append(mouse.pos)
                         reserved_end_cells.add(mouse.pos)
-                        for step_idx in range(1, 8):
+                        for step_idx in range(1, MAX_SPEED + 1):
                             reserved_steps.add((step_idx, mouse.pos))
                         continue
                     elif mouse.pos not in reserved_end_cells:
@@ -3095,7 +3094,7 @@ class BotStrategy:
                         stationary_ally_cells.add(mouse.pos)
                         planned_ally_ends.append(mouse.pos)
                         reserved_end_cells.add(mouse.pos)
-                        for step_idx in range(1, 8):
+                        for step_idx in range(1, MAX_SPEED + 1):
                             reserved_steps.add((step_idx, mouse.pos))
                         continue
 
@@ -3258,7 +3257,7 @@ class BotStrategy:
                 e for e in state.enemy if e.id not in doomed_ids and e.immunityTurns == 0 and e.dashCooldown <= 1
             ]
             for e in cd1_all:
-                e_range = 10 if e.equipment.boots > 0 else 8
+                e_range = e.dash_range
                 # Exception: guaranteed next-turn solo finish when healthy (> 50 HP), cd==1, enemy <= 50 HP on cd>=1
                 can_finish_solo = (
                     mouse.hp > 50
@@ -3269,7 +3268,7 @@ class BotStrategy:
                         1
                         for oe in cd1_all
                         if oe.id != e.id
-                        and manhattan(mouse.pos, oe.pos) <= (10 if oe.equipment.boots > 0 else 8) + 2
+                        and manhattan(mouse.pos, oe.pos) <= oe.dash_range + 2
                     )
                     == 0
                 )
@@ -3618,7 +3617,7 @@ class BotStrategy:
             self.prev_targets[mouse.id] = best_aligned_path[-1]
             return best_aligned_path[: mouse.speed], None
 
-        # Pass B: Offensive in-place facing turn if already within <= 8 steps, dash ready, seenBy OK
+        # Pass B: Offensive in-place facing turn if already within dash range, dash ready, seenBy OK
         dist_now = manhattan(mouse.pos, aim_now)
         if (
             not far_from_vuln
@@ -3626,7 +3625,7 @@ class BotStrategy:
             and mouse.dashCooldown == 0
             and enemy.immunityTurns <= 1
             and mouse.id in enemy.seenBy
-            and dist_now <= min(8, max_dash)
+            and dist_now <= max_dash
             and mouse.pos not in ball_danger
             and (mouse.hp > 50 or enemy.hp <= 50 or enemy.dashCooldown > 0)
             and plan.nearby_ready_enemies <= 1
@@ -3881,7 +3880,7 @@ class BotStrategy:
         best_score = -1e9
         cx, cy = center if center is not None else mouse.pos
         d_ranges = danger_ranges or [
-            (e.pos, (10 if e.equipment.boots > 0 else 8) + (3 if e.pocket.cheese > 0 else 0))
+            (e.pos, e.max_dash)
             for e in dangerous_enemies
         ]
         cur_min_ed = min(manhattan(mouse.pos, ep) for ep, _ in d_ranges)
@@ -3966,7 +3965,7 @@ class BotStrategy:
         cx, cy = center if center is not None else mouse.pos
         enemy_set = {e.pos for e in ring_enemies}
         live_threats = [
-            (e.pos, 10 if e.equipment.boots > 0 else 8, e.dashCooldown)
+            (e.pos, e.dash_range, e.dashCooldown)
             for e in ring_enemies
             if e.id not in doomed_ids and e.immunityTurns == 0
         ]
@@ -4191,7 +4190,7 @@ class BotStrategy:
         slot_pool = slot_defs[: min(4, len(slot_defs))]
 
         def _pair_score(m: Mouse, s_name: str, n_fac: str, s_dmg: int, scell: Coord) -> float:
-            reach_cap = 9 if m.equipment.boots > 0 else 7
+            reach_cap = m.dash_range - 1
             nfx, nfy = dir_vec(n_fac, y_sign)
             # Ideal approach staging cell sits 1-3 steps behind stop_cell looking toward pred_pos
             stage_d = manhattan(m.pos, scell)
@@ -4253,7 +4252,7 @@ class BotStrategy:
         pred_pos = assign.pred_pos
         stop_cell = assign.stop_cell
         aim_now = assign.enemy.pos
-        reach_cap = 9 if mouse.equipment.boots > 0 else 7
+        reach_cap = mouse.dash_range - 1
         ball_danger = self.world.ball_danger_cells
         ball_edges = self.world.ball_danger_edges
         k_ranges = kite_danger_ranges or []
@@ -4920,7 +4919,7 @@ class BotStrategy:
         planned_paths[mouse_id] = list(path)
         end_cell = path[-1]
         reserved_end_cells.add(end_cell)
-        for step_idx in range(1, 8):
+        for step_idx in range(1, MAX_SPEED + 1):
             cell = path[step_idx - 1] if step_idx - 1 < len(path) else end_cell
             reserved_steps.add((step_idx, cell))
 

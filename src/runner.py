@@ -262,7 +262,8 @@ class BotRunner:
         errors: list[str] = []
         move_ms = 0.0
         move_limit_ms = 0.0
-        if cmd.mice or cmd.recall:
+        # A missing command means wait. The server rejects a batch of bare IDs.
+        if cmd.recall or any(m.path or m.facing or m.heal for m in cmd.mice):
             move_t0 = time.monotonic()
             try:
                 status, pub_err = self.client.send_move(cmd)

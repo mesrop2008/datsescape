@@ -7,7 +7,7 @@ from maze_sim import simulate
 
 from src.config import Settings
 from src.delivery import DeliveryStrategy, TurnMap, neighbors
-from src.models import PlayerResponse
+from src.models import EnemyMouse, Mouse, PlayerResponse
 from src.runner import BotRunner
 from src.world import manhattan
 
@@ -26,6 +26,90 @@ def arena(turn=0, cells=None, mice=None, **kwargs):
 
 
 class TestDelivery(unittest.TestCase):
+    def test_two_empty_mice_can_finish_together_but_protect_cargo(self):
+        mice = [
+            {"id": "a", "position": [5, 30], "facing": "right"},
+            {"id": "b", "position": [10, 26], "facing": "down"},
+        ]
+        enemy = [{"id": "target", "position": [10, 30], "facing": "right", "hp": 80, "seenBy": ["a", "b"]}]
+        cells = [[x, y] for x in range(4, 18) for y in range(25, 32)]
+
+        def decide():
+            return DeliveryStrategy().decide(arena(cells=cells, mice=mice, enemy=enemy)).mice
+
+        actions = decide()
+        self.assertEqual([c.target for c in actions], ["target", "target"])
+        self.assertEqual({tuple(c.path[-2]) for c in actions}, {(9, 30), (10, 29)})
+        mice[0]["pocket"] = {"coins": 1}
+        self.assertTrue(all(c.target is None for c in decide()))
+
+    def test_empty_batch_does_not_send_rejected_post(self):
+        state = arena(cells=[[5, 30]], walls=[[4, 30], [6, 30], [5, 29], [5, 31]])
+        client = Mock(last_limit_wait_ms=0)
+        client.get_arena.return_value = (state, {})
+        with patch("src.runner.JsonlRoundLogger"), patch("src.runner.time.sleep"):
+            runner = BotRunner(Settings(token="test", base_url="http://localhost"), client=client)
+            runner.run_once()
+        client.send_move.assert_not_called()
+
+    def test_new_speed_and_dash_limits_respect_server_speed(self):
+        base = Mouse(id="a", position=[8, 30])
+        boots = EnemyMouse(id="b", position=[16, 30], equipment={"boots": 1}, pocket={"cheese": 1})
+        self.assertEqual((base.speed, base.dash_range, base.boosted_dash_range), (8, 11, 14))
+        self.assertEqual((boots.speed, boots.dash_range, boots.max_dash), (10, 13, 16))
+        slow = Mouse(id="c", position=[5, 30], speed=5, equipment={"boots": 1})
+        cmd = DeliveryStrategy().decide(arena(mice=[slow], evacuationCells=[[30, 30]]))
+        self.assertEqual(len(cmd.mice[0].path), 5)
+
+    def test_heal_loaded_mouse_above_lethal_ball_threshold(self):
+        for hp, stock, used in [(75, 4, 1), (25, 3, 2), (25, 1, 1)]:
+            m = {"id": "m", "position": [5, 30], "hp": hp, "pocket": {"cheese": stock, "coins": 7}}
+            action = DeliveryStrategy().decide(arena(mice=[m])).mice[0]
+            self.assertEqual(action.heal, used)
+            self.assertIsNone(action.path)
+
+    def test_ball_does_not_erase_route_or_permit_crossing(self):
+        state = arena(evacuationCells=[[30, 30]], traps=[{"position": [9, 29], "facing": "down"}])
+        bot = DeliveryStrategy()
+        action = bot.decide(state).mice[0]
+        board = TurnMap(bot.world, state)
+        self.assertIn((5, 30), board.field(board.exits, board.starts))
+        self.assertEqual(action.path[-1], [8, 30])
+
+    def test_stalled_group_finds_a_promising_portal_without_assuming_landing(self):
+        # Replay pattern: a portal previously revealed a disconnected inner corridor.
+        cells = {(x, 30) for x in range(4, 10)} | {(x, 30) for x in range(16, 31)}
+        walls = {q for p in cells for q in neighbors(p)} - cells - {(3, 30)}
+        bot = DeliveryStrategy()
+        bot.decide(arena(cells=list(cells), walls=list(walls)))
+        bot.world._record_teleport_outcome((9, 30), (16, 30), 1)
+        state = arena(14, cells=list(cells), walls=list(walls))
+        action = bot.decide(state).mice[0]
+        self.assertEqual(action.path, [[6, 30], [7, 30], [8, 30], [9, 30]])
+        self.assertFalse(bot.world.teleport_links)
+
+    def test_late_fresh_wave_switches_without_sacrificing_a_delivery(self):
+        fresh = [{"id": str(i), "position": [18 + i, 411]} for i in range(7)]
+        late = PlayerResponse(
+            roundId="late", turnNo=880, size=[823, 823], mice=fresh, cells=[[x, 411] for x in range(15, 40)]
+        )
+        bot = DeliveryStrategy()
+        bot.decide(late)
+        self.assertIsNotNone(bot.patrol)
+        bot.decide(PlayerResponse(roundId="late", turnNo=881, size=[823, 823]))
+        self.assertIsNone(bot.patrol)
+        late.mice[0].pocket.coins = 4
+        late.turnNo = 888
+        bot.decide(late)
+        self.assertIsNone(bot.patrol)
+
+    def test_extended_enemy_reach_can_trigger_guard(self):
+        state = arena(
+            mice=[{"id": "m", "position": [17, 30], "hp": 50, "facing": "right"}],
+            enemy=[{"id": "e", "position": [5, 30], "facing": "right"}],
+        )
+        self.assertEqual(DeliveryStrategy().decide(state).mice[0].facing, "left")
+
     def test_default_runner_and_evacuation_accounting(self):
         # Alive before evacuation, absent after it. A death, a survivor, and
         # a recalled mouse must not increase the evacuation counter.
@@ -71,7 +155,7 @@ class TestDelivery(unittest.TestCase):
         self.assertEqual(len({tuple(c.path[-1]) for c in cmd.mice}), 7)
         for c in cmd.mice:
             self.assertIsNone(c.target)
-            self.assertLessEqual(len(c.path), 5)
+            self.assertLessEqual(len(c.path), 8)
             self.assertGreater(c.path[-1][0], int(c.id))
             self.assertNotEqual(c.path[-1], [12, 30])
 
@@ -101,7 +185,7 @@ class TestDelivery(unittest.TestCase):
         )
         cmd = DeliveryStrategy().decide(state)
         self.assertFalse(cmd.recall)
-        self.assertEqual(cmd.mice[0].path[-1], [17, 30])
+        self.assertEqual(cmd.mice[0].path[-1], [16, 32])
 
     def test_probe_rejected_by_wall_does_not_repeat(self):
         cells = {(5, 30), (6, 30)}
@@ -139,7 +223,7 @@ class TestDelivery(unittest.TestCase):
         self.assertIsNone(cmd.path)
         full["hp"] = 100
         c = DeliveryStrategy().decide(arena(mice=[full], coins=[[8, 30]], evacuationCells=[[30, 30]])).mice[0]
-        self.assertEqual(c.path[-1], [10, 30])
+        self.assertEqual(c.path[-1], [13, 30])
 
     def test_rolling_ball_bounces_and_blocks_intermediate_steps(self):
         state = arena(

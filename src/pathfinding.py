@@ -7,7 +7,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
-from .models import Coord
+from .models import MAX_SPEED, Coord
 from .world import dir_vec, manhattan
 
 ORTHO_DIRS: tuple[Coord, ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -163,7 +163,7 @@ def local_bfs_scan(
             step_w = unverified_cost if (has_unv_pen and nxt not in verified_safe) else 1.0
             if dead_ends and nxt in dead_ends:
                 step_w += 1.0 if cur_in_dead else dead_end_cost
-            if nxt_step <= 8:
+            if nxt_step <= MAX_SPEED:
                 if reserved_steps and (nxt_step, nxt) in reserved_steps:
                     step_w += 35.0
                 if reserved_ends and nxt in reserved_ends:
@@ -222,7 +222,7 @@ def astar_to_any(
     outward_penalty: float = 0.0,
     max_expansions: int = 2500,
     heuristic_weight: float = 1.0,
-    reserved_end_max_step: int = 8,
+    reserved_end_max_step: int = MAX_SPEED,
 ) -> Optional[list[Coord]]:
     """Weighted A* strictly inside walkable (unless allow_unknown=True), with dead_ends, teleports & step conflicts."""
     goal_set = set(goals)
@@ -383,7 +383,7 @@ def astar_toward_point(
     reserved_steps: Optional[set[tuple[int, Coord]]] = None,
     reserved_ends: Optional[set[Coord]] = None,
     heuristic_weight: float = 1.0,
-    reserved_end_max_step: int = 8,
+    reserved_end_max_step: int = MAX_SPEED,
 ) -> Optional[list[Coord]]:
     """Find weighted path to `target`, or to closest reachable node to `target`."""
     if start == target:

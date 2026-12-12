@@ -450,6 +450,8 @@ class WorldMemory:
                     prev_p = self.prev_mouse_pos[m.id]
                     if m.id not in teleported_this_turn:
                         max_expected = max(m.speed, self.prev_mouse_speed.get(m.id, m.speed)) + 6
+                        if paths_match_prev_turn:
+                            max_expected = max(max_expected, len(self.last_command_paths.get(m.id, ())))
                         if manhattan(m.pos, prev_p) > max_expected:
                             jumped += 1
                             silent_teleported.append((m, prev_p))
@@ -645,7 +647,7 @@ class WorldMemory:
         self.prev_enemy_threat_mice = {
             m.id
             for m in state.mice
-            if any(manhattan(m.pos, e.pos) <= 13 for e in state.enemy)
+            if any(manhattan(m.pos, e.pos) <= e.max_dash + 1 for e in state.enemy)
         }
 
         # 12. Maintain persistent incremental connected-component & frontier epoch state.

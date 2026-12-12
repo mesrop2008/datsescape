@@ -6,10 +6,16 @@ import heapq
 import math
 from collections import deque
 
-from .models import CommandMouse, CommandPlayer, Coord, Mouse, PlayerResponse
+from .models import MAX_SPEED, CommandMouse, CommandPlayer, Coord, Mouse, PlayerResponse
 from .pathfinding import find_dash_path
-from .strategy import plan_legal_dash
-from .world import WorldMemory, dir_vec, manhattan, opposite_facing, to_coord
+from .strategy import (
+    BotStrategy,
+    DashCandidate,
+    assign_surround_volley,
+    classify_side_slot,
+    plan_legal_dash,
+)
+from .world import WorldMemory, dir_vec, manhattan, opposite_facing
 
 
 def neighbors(p: Coord) -> tuple[Coord, Coord, Coord, Coord]:
@@ -33,7 +39,6 @@ class TurnMap:
         self.expiring = {p for p, seen in world.known_trap_turns.items() if state.turnNo == seen + 3}
         self.jammed = any(world.collision_streak.get(m.id, 0) for m in state.mice)
         self.probing: set[Coord] = set()
-        self.targets: set[str] = set()
         self.balls: set[Coord] = set()
         self.next_balls: set[Coord] = set()
         for ball in world.tracked_balls:
@@ -44,10 +49,14 @@ class TurnMap:
             for step in range(12):
                 pos, facing = world._advance_ball_pos(pos, facing, 1)
                 (self.balls if step < 6 else self.next_balls).add(pos)
-        self.blocked = self.active | self.balls | world.blocked_spawn_cells
+        self.blocked = self.active | world.blocked_spawn_cells
         if all(m.id in world.left_spawn_mice for m in state.mice):
             self.blocked.update(world.current_wave_spawn_cells - self.starts)
+        # A moving ball may temporarily seal a doorway. Keep the route on
+        # the structural map and check the actual steps against the ball.
         self.floor = world.walkable_cells - self.blocked
+        self.blocked.update(self.balls)
+        self.portals: set[Coord] = set()
         self.safe = world.verified_safe_cells | (world.known_trap_turns.keys() - self.active)
         self.reserved = self.enemies | self.starts
         self.trail: set[Coord] = set()
@@ -61,7 +70,7 @@ class TurnMap:
             and p not in self.blocked
         )
 
-    def frontier(self, start: Coord) -> Coord | None:
+    def frontier(self, start: Coord, stalled: bool = False, avoid: Coord | None = None) -> Coord | None:
         """Search through real corridors, allowing the route to start outwards.
 
         Only the last step may enter fog. Once probed, a wall can never be a
@@ -73,9 +82,10 @@ class TurnMap:
         best = math.inf
         goal = None
         walls = self.world.walls
-        while queue and len(seen) < 6500:
+        portals = {}
+        while queue and len(seen) < 8500:
             p, steps = queue.popleft()
-            if steps > 64 and goal is not None:
+            if steps > (320 if stalled else 96) and goal is not None:
                 break
             for q in neighbors(p):
                 if q in seen:
@@ -84,6 +94,15 @@ class TurnMap:
                     seen.add(q)
                     queue.append((q, steps + 1))
                     continue
+                # Results are reported one turn after the trigger.
+                if (
+                    stalled
+                    and q in self.world.known_teleports
+                    and q in self.active
+                    and self.state.turnNo >= self.world.known_trap_turns[q] + 5
+                    and q not in self.balls
+                ):
+                    portals.setdefault(q, steps)
                 if not self.unknown(q):
                     continue
                 x, y = q
@@ -96,14 +115,44 @@ class TurnMap:
                     shadow += 4
                 if side_a in self.floor or side_b in self.floor:
                     shadow -= 2
-                score = steps + 2.4 * math.hypot(x - cx, y - cy) + 0.22 * manhattan(q, self.center) + shadow
+                radial = math.hypot(x - cx, y - cy)
+                score = steps + (5.5 if stalled else 2.4) * radial + 0.22 * manhattan(q, self.center) + shadow
+                if stalled:
+                    # Probe gaps facing another visible corridor before the
+                    # numerous partially visible side walls in old branches.
+                    if (x + dx, y + dy) in self.floor:
+                        score -= 12
+                    score += 3 * shadow
+                if avoid is not None:
+                    score += 4 * max(0, 20 - manhattan(q, avoid))
                 if score < best:
                     best, goal = score, q
+        for entry, steps in portals.items():
+            landing = self.world.teleport_all_links.get(entry)
+            if not landing or landing in seen or landing not in self.floor:
+                continue
+            # A previous jump reveals a possible way across a sealed wall.
+            # The landing is random. Never encode it as a walkable edge.
+            region = {landing}
+            todo = deque([landing])
+            while todo and len(region) < 300:
+                for q in neighbors(todo.popleft()):
+                    if q in self.floor and q not in region:
+                        region.add(q)
+                        todo.append(q)
+            inner = min(math.dist(p, self.center) for p in region)
+            if inner + 10 > math.dist(entry, self.center) or region & seen:
+                continue
+            score = steps + 5.5 * inner + 0.22 * manhattan(entry, self.center) + 30
+            if score < best:
+                best, goal = score, entry
+        if goal in portals:
+            self.portals.add(goal)
         return goal
 
     def field(self, goals: set[Coord], starts: set[Coord]) -> dict[Coord, int]:
         """Reverse Dijkstra. A tested route is worth a small detour."""
-        dist = {p: 0 for p in goals if p not in self.blocked}
+        dist = {p: 0 for p in goals if p not in self.blocked or p in self.portals}
         queue = [(0, p) for p in dist]
         heapq.heapify(queue)
         pending = starts.copy()
@@ -135,7 +184,7 @@ class TurnMap:
         if can_take and (p in w.coins or (bag and bag.coins)):
             return 135
         if m.pocket.cheese < m.max_cheese and (p in w.cheese or (bag and bag.cheese)):
-            return 150 if m.hp <= 50 else (95 if not m.pocket.cheese else 50)
+            return 150 if m.hp <= 75 else (95 if not m.pocket.cheese else 50)
         if bag and (m.id, p) not in w.ignored_bags_by_mouse:
             if any(
                 getattr(bag, k) and not getattr(m.equipment, k) for k in ("cap", "boots", "armor", "belt")
@@ -153,7 +202,7 @@ class TurnMap:
             if enemy.dashCooldown > 1:
                 continue
             d = manhattan(p, enemy.pos)
-            reach = 9 + 2 * bool(enemy.equipment.boots) + 3 * bool(enemy.pocket.cheese)
+            reach = enemy.max_dash + 1
             if d > reach:
                 continue
             fx, fy = dir_vec(enemy.facing, self.world.y_up_sign)
@@ -165,7 +214,7 @@ class TurnMap:
         """Enumerate legal endpoints, minimizing risk along each entire path."""
         start = m.pos
         forbidden = self.world.current_wave_spawn_cells if m.id in self.world.left_spawn_mice else ()
-        fragile = (m.hp <= 50 or m.pocket.coins > 0) and not m.equipment.cap
+        fragile = (m.hp <= 75 or m.pocket.coins > 0) and not m.equipment.cap
         recent = self.world.recent_positions[m.id]
         # Skip a detour if even a direct trip would use the remaining turns.
         urgent = manhattan(start, self.center) + 10 >= turns * m.speed
@@ -179,7 +228,7 @@ class TurnMap:
             following: dict[Coord, tuple[int, list[Coord]]] = {}
             for p, (risk, route) in layer.items():
                 for q in neighbors(p):
-                    if q not in dist or q in forbidden or q in self.probing:
+                    if q not in dist or q in forbidden or q in self.probing or q in self.balls:
                         continue
                     blind = q not in self.floor
                     if blind and p != start and p in self.reserved:
@@ -219,7 +268,7 @@ class TurnMap:
             self.probing.update(p for p in path if p not in self.safe)
         # A probe into a blind tunnel may keep walking straight. The server
         # truncates at the first wall; reserve each possible stopping point.
-        if path[-1] not in self.floor:
+        if path[-1] not in self.floor and path[-1] not in self.portals:
             last = path[-2] if len(path) > 1 else start
             dx, dy = path[-1][0] - last[0], path[-1][1] - last[1]
             self.reserved.add(last)
@@ -241,37 +290,72 @@ class TurnMap:
             fx, fy = dir_vec(enemy.facing, self.world.y_up_sign)
             if damage < m.hp or (m.pos[0] - enemy.pos[0]) * fx + (m.pos[1] - enemy.pos[1]) * fy < 0:
                 continue
-            reach = 8 + 2 * bool(enemy.equipment.boots) + 3 * bool(enemy.pocket.cheese)
+            reach = enemy.max_dash
             if find_dash_path(
                 enemy.pos, enemy.facing, m.pos, reach, self.floor, self.blocked, self.world.y_up_sign
             ):
                 return opposite_facing(enemy.facing)
         return None
 
-    def finish_enemy(self, m: Mouse, turns: int) -> CommandMouse | None:
-        """Take inexpensive finishing hits without interrupting a delivery."""
-        if m.immunityTurns or m.dashCooldown or m.pocket.coins or m.hp <= 50:
-            return None
-        distance = manhattan(m.pos, self.center)
-        unreachable = distance > turns * 7 + 5
+    def volleys(self, turns: int) -> dict[str, DashCandidate]:
+        """Combine lethal hits on the route without sending couriers into a fight."""
+        attacks = {}
+        occupied = set()
+        ready = [e for e in self.state.enemy if not e.dashCooldown]
         for e in sorted(self.state.enemy, key=lambda e: (e.hp, -e.pocket.coins)):
-            if e.hp > 50 or e.equipment.armor or e.immunityTurns or e.id in self.targets:
+            if e.immunityTurns or not e.seenBy:
                 continue
-            attempt = plan_legal_dash(m, e, self.floor, self.blocked, y_up_sign=self.world.y_up_sign)
-            if not attempt:
+            candidates = []
+            for m in self.state.mice:
+                if m.id in attacks or m.immunityTurns or m.pocket.coins or m.hp <= 50:
+                    continue
+                if m.hp <= 75 and m.pocket.cheese:
+                    continue
+                if any(manhattan(m.pos, p) <= m.speed for p in self.exits):
+                    continue
+                attempt = plan_legal_dash(m, e, self.floor, self.blocked, y_up_sign=self.world.y_up_sign)
+                if not attempt:
+                    continue
+                path, boost, damage, stop = attempt
+                if stop in self.enemies or stop in self.next_balls or stop in self.expiring:
+                    continue
+                if stop != m.pos and stop in self.starts:
+                    continue
+                distance = manhattan(m.pos, self.center)
+                if distance <= turns * MAX_SPEED + 5 and manhattan(stop, self.center) > distance:
+                    continue
+                candidates.append(
+                    DashCandidate(
+                        m,
+                        e,
+                        path,
+                        stop,
+                        damage,
+                        boost,
+                        0,
+                        classify_side_slot(m.facing, e.facing, self.world.y_up_sign),
+                    )
+                )
+            chosen = assign_surround_volley(
+                e,
+                candidates,
+                occupied,
+                set(attacks),
+                ready,
+                n_alive_mice=len(self.state.mice),
+                enemy_cells=self.enemies,
+            )
+            if (
+                e.equipment.armor
+                and chosen
+                and sum(d.damage for d in chosen) - max(d.damage for d in chosen) < e.hp
+            ):
                 continue
-            path, _, damage, stop = attempt
-            if damage < e.hp or stop in self.reserved or stop in self.next_balls:
-                continue
-            if not unreachable and (manhattan(stop, self.center) > distance or e.dashCooldown == 0):
-                continue
-            # Dashes resolve before walking; even a departing ally still
-            # occupies its initial cell in this phase.
-            if stop != m.pos and stop in self.starts:
-                continue
-            self.targets.add(e.id)
-            return CommandMouse(id=m.id, path=[list(p) for p in path], target=e.id)
-        return None
+            for dc in chosen:
+                attacks[dc.mouse.id] = dc
+                occupied.add(dc.stop_cell)
+        self.reserved.update(occupied)
+        return attacks
 
 
 class DeliveryStrategy:
@@ -279,19 +363,51 @@ class DeliveryStrategy:
         self.total_turns = total_turns
         self.center = explicit_center
         self.world = WorldMemory(explicit_center=explicit_center, delivery_mode=True)
+        self.progress: dict[str, tuple[float, int]] = {}
+        self.patrol: BotStrategy | None = None
 
     def decide(self, state: PlayerResponse, turns_remaining_hint: int | None = None) -> CommandPlayer:
         world = self.world
         if state.roundId != world.round_id:
             world.reset_for_round(state.roundId, self.center)
+            self.patrol = None
+        if self.patrol and state.mice:
+            return self.patrol.decide(state, turns_remaining_hint)
         world.update(state)
         command = CommandPlayer(roundId=state.roundId, turnNo=state.turnNo)
         if not state.mice:
+            self.patrol = None
             return command
         turns = max(
             1, self.total_turns - state.turnNo if turns_remaining_hint is None else turns_remaining_hint
         )
         board = TurnMap(world, state)
+        if world.wave_respawned_this_turn:
+            self.progress.clear()
+            # Only switch at the start of a fresh expedition. Even a
+            # straight dash-free route with boots would miss the deadline.
+            nearest = min(manhattan(m.pos, board.center) for m in state.mice)
+            if (
+                nearest > MAX_SPEED * turns + 5
+                and len(state.mice) >= 5
+                and all(
+                    manhattan(m.pos, exit_cell) > MAX_SPEED * turns
+                    for m in state.mice
+                    for exit_cell in board.exits
+                )
+                and not any(m.pocket.coins for m in state.mice)
+            ):
+                self.patrol = BotStrategy(self.total_turns, self.center, enable_ring_runner=True)
+                return self.patrol.decide(state, turns)
+
+        stalled = set()
+        for mouse in state.mice:
+            radius = math.dist(mouse.pos, board.center)
+            best, since = self.progress.setdefault(mouse.id, (radius, state.turnNo))
+            if radius <= best - 6:
+                self.progress[mouse.id] = radius, state.turnNo
+            elif state.turnNo - since >= 12:
+                stalled.add(mouse.id)
 
         # Keep one route for the whole group. A healthy mouse without cargo
         # takes first choice of the new cells, even a few steps behind.
@@ -304,10 +420,27 @@ class DeliveryStrategy:
             )
 
         squad = sorted(state.mice, key=priority)
+        attacks = board.volleys(turns)
         starts = board.starts
         fields = [board.field(board.exits, starts)] if board.exits else []
+        main_goal = None
+        scout = (
+            next(
+                (m for m in squad[1:] if m.id in stalled and m.hp > 50 and m.pocket.coins <= 1),
+                None,
+            )
+            if len(squad) >= 4
+            else None
+        )
         paths = {}
         for m in squad:
+            if m.id in attacks:
+                hit = attacks[m.id]
+                paths[m.id] = hit.path[:-1]
+                command.mice.append(
+                    CommandMouse(id=m.id, target=hit.enemy.id, path=[list(p) for p in hit.path])
+                )
+                continue
             board.reserved.discard(m.pos)
             dist = next(
                 (
@@ -317,32 +450,33 @@ class DeliveryStrategy:
                 ),
                 None,
             )
+            if m is scout and main_goal and not board.exits:
+                alternative = board.frontier(m.pos, stalled=True, avoid=main_goal)
+                if alternative and manhattan(alternative, main_goal) > 10:
+                    dist = board.field({alternative}, {m.pos})
             if dist is None:
-                goal = board.frontier(m.pos)
+                goal = board.frontier(m.pos, stalled=m.id in stalled)
+                main_goal = main_goal or goal
                 dist = board.field({goal}, starts) if goal is not None else {}
                 fields.append(dist)
             path = board.walk(m, dist, turns)
             exiting = bool(path and path[-1] in board.exits)
-            heal = m.pocket.cheese and m.hp <= 50 and m.pos not in board.balls
+            # A ball deals 75 damage. Stop at 100 rather than leaving
+            # a loaded courier at exactly 75 with spare cheese.
+            heal = m.pocket.cheese and m.hp <= 75
             action = CommandMouse(id=m.id)
             stop = m.pos
             guard = board.guard(m) if turns > 1 and m.pos not in board.balls else None
             if heal and (not exiting or guard):
-                action.heal = 1
+                action.heal = min(m.pocket.cheese, 2 if m.hp <= 25 else 1)
             elif guard:
                 action.facing = guard
-            else:
-                dash = None if exiting else board.finish_enemy(m, turns)
-                if dash:
-                    action = dash
-                    path = list(map(to_coord, dash.path or []))[:-1]
-                if path:
-                    if not dash:
-                        board.reserve_walk(m.pos, path, m.speed)
-                        action.path = [list(p) for p in path]
-                    stop = path[-1]
-                    board.trail.update(path)
-                    paths[m.id] = path
+            elif path:
+                board.reserve_walk(m.pos, path, m.speed)
+                action.path = [list(p) for p in path]
+                stop = path[-1]
+                board.trail.update(path)
+                paths[m.id] = path
             board.reserved.add(stop)
             command.mice.append(action)
         world.record_sent_commands(paths, state.turnNo)

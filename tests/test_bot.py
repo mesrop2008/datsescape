@@ -1796,30 +1796,30 @@ class TestWolfpackStrategy(unittest.TestCase):
         e_unseen = e0.model_copy(update={"seenBy": []})
         self.assertIsNone(plan_legal_dash(m_right, e_unseen, walkable, set(), allow_boost=True))
 
-        # 3) Exact invariants on valid 8-step dash and 11-step boosted dash (+2 boots)
-        e_seen = e0.model_copy(update={"position": [428, 802], "facing": "right", "seenBy": ["m1"]})
+        # 3) Exact invariants on valid 11-step dash and 14-step boosted dash (+2 boots)
+        e_seen = e0.model_copy(update={"position": [431, 802], "facing": "right", "seenBy": ["m1"]})
         m_far = m0.model_copy(update={"position": [419, 802], "facing": "right", "pocket": MousePocket(cheese=1, coins=0)})
-        # Distance to stop_cell (427, 802) is 8 <= 8: must NOT set boost=True!
+        # Distance to stop_cell (430, 802) is 11 <= 11: must NOT set boost=True!
         res_base = plan_legal_dash(m_far, e_seen, walkable, set(), allow_boost=True)
         self.assertIsNotNone(res_base)
         assert res_base is not None
         p_base, boost_base, dmg_base, stop_base = res_base
-        self.assertEqual(stop_base, (427, 802))
-        self.assertEqual(p_base[-1], (428, 802))
-        self.assertEqual(p_base[-2], (427, 802))
+        self.assertEqual(stop_base, (430, 802))
+        self.assertEqual(p_base[-1], (431, 802))
+        self.assertEqual(p_base[-2], (430, 802))
         self.assertFalse(boost_base)
         self.assertEqual(dmg_base, 50)
-        self.assertEqual(len(p_base) - 1, 8)
+        self.assertEqual(len(p_base) - 1, 11)
 
-        # Move enemy to [430, 802]: stop_cell (429, 802) is 10 steps away (> 8 base, <= 11 boosted)
-        e_far = e_seen.model_copy(update={"position": [430, 802]})
+        # Move enemy to [434, 802]: stop_cell (433, 802) is 14 steps away (> 11 base, <= 14 boosted)
+        e_far = e_seen.model_copy(update={"position": [434, 802]})
         self.assertIsNone(plan_legal_dash(m_far, e_far, walkable, set(), allow_boost=False))
         res_boost = plan_legal_dash(m_far, e_far, walkable, set(), allow_boost=True)
         self.assertIsNotNone(res_boost)
         assert res_boost is not None
         p_boost, use_boost, dmg_boost, stop_boost = res_boost
         self.assertTrue(use_boost)
-        self.assertEqual(len(p_boost) - 1, 10)
+        self.assertEqual(len(p_boost) - 1, 14)
         self.assertEqual((p_boost[-1][0] - p_boost[-2][0], p_boost[-1][1] - p_boost[-2][1]), dir_vec("right", -1))
 
     def test_backstab_oneshot_without_armor_vs_with_armor(self) -> None:
@@ -2605,7 +2605,7 @@ class TestWolfpackRefinements(unittest.TestCase):
 
     def test_cheese_boost_reserve_and_phase3_4_rescue_priority(self) -> None:
         cells = [[x, y] for x in range(410, 440) for y in range(801, 806)]
-        # Cheese == 1 even at hp=100 must NOT boost dash (needs 10 steps for stop_cell [424,803] from [415,803] = 9)
+        # Cheese == 1 even at hp=100 must NOT boost dash (12 steps to stop at [427,803])
         s_c1 = PlayerResponse.model_validate(
             {
                 "roundId": "r-c1",
@@ -2613,7 +2613,7 @@ class TestWolfpackRefinements(unittest.TestCase):
                 "size": [823, 823],
                 "cells": cells,
                 "mice": [{"id": "m1", "position": [415, 803], "facing": "right", "hp": 100, "pocket": {"cheese": 1}}],
-                "enemy": [{"id": "e1", "position": [425, 803], "facing": "right", "hp": 30, "dashCooldown": 1, "seenBy": ["m1"]}],
+                "enemy": [{"id": "e1", "position": [428, 803], "facing": "right", "hp": 30, "dashCooldown": 1, "seenBy": ["m1"]}],
             }
         )
         cmd_c1 = BotStrategy(explicit_center=(411, 411)).decide(s_c1)
@@ -2628,7 +2628,7 @@ class TestWolfpackRefinements(unittest.TestCase):
                 "size": [823, 823],
                 "cells": cells,
                 "mice": [{"id": "m1", "position": [415, 803], "facing": "right", "hp": 100, "pocket": {"cheese": 2}}],
-                "enemy": [{"id": "e1", "position": [425, 803], "facing": "right", "hp": 30, "dashCooldown": 1, "seenBy": ["m1"]}],
+                "enemy": [{"id": "e1", "position": [428, 803], "facing": "right", "hp": 30, "dashCooldown": 1, "seenBy": ["m1"]}],
             }
         )
         cmd_c2 = BotStrategy(explicit_center=(411, 411)).decide(s_c2)
@@ -3879,7 +3879,7 @@ class TestArmoredConvoyStrategy(unittest.TestCase):
         dashes = [c for c in cmd.mice if c.target == "e20"]
         self.assertEqual(len(dashes), 1)
 
-        # Reserve last 1 cheese: dash >8 steps away MUST NOT set boost=True when pocket.cheese == 1
+        # Reserve last 1 cheese: dash >11 steps away MUST NOT set boost=True when pocket.cheese == 1
         cmd_no_boost = BotStrategy().decide(
             PlayerResponse.model_validate(
                 {
@@ -3891,7 +3891,7 @@ class TestArmoredConvoyStrategy(unittest.TestCase):
                         {"id": "esc", "position": [410, 803], "facing": "right", "hp": 100, "dashCooldown": 0, "pocket": {"cheese": 1}},
                     ],
                     "enemy": [
-                        {"id": "efar", "position": [421, 803], "facing": "right", "hp": 50, "dashCooldown": 1, "seenBy": ["esc"]},
+                        {"id": "efar", "position": [424, 803], "facing": "right", "hp": 50, "dashCooldown": 1, "seenBy": ["esc"]},
                     ],
                 }
             )
