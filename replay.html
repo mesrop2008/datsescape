@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <title>DatsEscape Replay Viewer</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      padding: 10px 16px;
+      background: #1e293b;
+      border-bottom: 1px solid #334155;
+      display: flex;
+      gap: 14px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    button {
+      background: #334155;
+      color: #f8fafc;
+      border: 1px solid #475569;
+      border-radius: 6px;
+      padding: 5px 10px;
+      cursor: pointer;
+    }
+    button:hover { background: #475569; }
+    input[type="range"] { width: 280px; }
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 340px;
+      min-height: 0;
+    }
+    #canvas-wrap {
+      position: relative;
+      overflow: hidden;
+      background: #020617;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    aside {
+      background: #1e293b;
+      border-left: 1px solid #334155;
+      padding: 12px;
+      overflow-y: auto;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .drop-hint {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+      color: #94a3b8;
+      font-size: 18px;
+    }
+    .badge { display: inline-block; padding: 2px 6px; border-radius: 4px; background: #334155; margin-right: 4px; }
+    pre { white-space: pre-wrap; word-break: break-word; background: #0f172a; padding: 8px; border-radius: 6px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>DatsEscape Replay</strong>
+    <input type="file" id="fileInput" accept=".jsonl,.txt" />
+    <button id="prevBtn">◀ Назад</button>
+    <button id="playBtn">▶ Пауза/Старт</button>
+    <button id="nextBtn">Вперёд ▶</button>
+    <input type="range" id="turnSlider" min="0" max="0" value="0" />
+    <span id="turnLabel">Ход: - / -</span>
+    <button id="resetViewBtn">Центр</button>
+  </header>
+  <main>
+    <div id="canvas-wrap">
+      <canvas id="canvas"></canvas>
+      <div class="drop-hint" id="dropHint">Перетащите .jsonl файл лога сюда или выберите выше</div>
+    </div>
+    <aside>
+      <div id="stats">Нет данных</div>
+      <h4>Мыши отряда</h4>
+      <div id="miceList"></div>
+      <h4>Ошибки / Последний ход</h4>
+      <pre id="metaDump">-</pre>
+    </aside>
+  </main>
+
+  <script>
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const fileInput = document.getElementById('fileInput');
+    const turnSlider = document.getElementById('turnSlider');
+    const turnLabel = document.getElementById('turnLabel');
+    const dropHint = document.getElementById('dropHint');
+    const statsEl = document.getElementById('stats');
+    const miceListEl = document.getElementById('miceList');
+    const metaDumpEl = document.getElementById('metaDump');
+
+    let frames = [];
+    let knownCells = new Set();
+    let knownWalls = new Set();
+    let curIdx = 0;
+    let playing = false;
+    let playTimer = null;
+
+    let camX = 0, camY = 0, zoom = 14;
+    let dragging = false, dragX = 0, dragY = 0;
+
+    function resize() {
+      canvas.width = canvas.clientWidth;
+      canvas.height = canvas.clientHeight;
+      draw();
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    function loadText(text) {
+      frames = text.split(/\r?\n/).filter(Boolean).map(line => {
+        try { return JSON.parse(line); } catch { return null; }
+      }).filter(Boolean);
+      if (!frames.length) return;
+      dropHint.style.display = 'none';
+      knownCells.clear();
+      knownWalls.clear();
+      for (const f of frames) {
+        const a = f.arena || {};
+        for (const c of (a.cells || [])) knownCells.add(c[0] + ',' + c[1]);
+        for (const w of (a.walls || [])) knownWalls.add(w[0] + ',' + w[1]);
+      }
+      curIdx = 0;
+      turnSlider.max = frames.length - 1;
+      turnSlider.value = 0;
+      centerOnCur();
+      draw();
+    }
+
+    function centerOnCur() {
+      const f = frames[curIdx];
+      if (!f) return;
+      const mice = (f.arena && f.arena.mice) || [];
+      if (mice.length) {
+        let sx = 0, sy = 0;
+        for (const m of mice) { sx += m.position[0]; sy += m.position[1]; }
+        camX = sx / mice.length;
+        camY = sy / mice.length;
+      }
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const f = frames[curIdx];
+      if (!f) return;
+      const a = f.arena || {};
+      const cmd = f.command || {};
+      const cx = canvas.width / 2;
+      const cy = canvas.height / 2;
+      const toScreen = (x, y) => [cx + (x - camX) * zoom, cy + (y - camY) * zoom];
+
+      // Explored memory
+      ctx.fillStyle = '#0f172a';
+      for (const key of knownCells) {
+        const [x, y] = key.split(',').map(Number);
+        const [sx, sy] = toScreen(x, y);
+        if (sx < -zoom || sy < -zoom || sx > canvas.width || sy > canvas.height) continue;
+        ctx.fillRect(sx, sy, zoom, zoom);
+      }
+
+      // Currently visible cells
+      ctx.fillStyle = '#1e293b';
+      for (const [x, y] of (a.cells || [])) {
+        const [sx, sy] = toScreen(x, y);
+        ctx.fillRect(sx, sy, zoom, zoom);
+      }
+
+      // Known walls
+      ctx.fillStyle = '#475569';
+      for (const key of knownWalls) {
+        const [x, y] = key.split(',').map(Number);
+        const [sx, sy] = toScreen(x, y);
+        if (sx < -zoom || sy < -zoom || sx > canvas.width || sy > canvas.height) continue;
+        ctx.fillRect(sx, sy, zoom, zoom);
+      }
+
+      // Coins
+      ctx.fillStyle = '#facc15';
+      for (const [x, y] of (a.coins || [])) {
+        const [sx, sy] = toScreen(x, y);
+        ctx.beginPath();
+        ctx.arc(sx + zoom / 2, sy + zoom / 2, zoom * 0.28, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Cheese
+      ctx.fillStyle = '#fb923c';
+      for (const [x, y] of (a.cheese || [])) {
+        const [sx, sy] = toScreen(x, y);
+        ctx.fillRect(sx + zoom * 0.25, sy + zoom * 0.25, zoom * 0.5, zoom * 0.5);
+      }
+
+      // Bags
+      ctx.fillStyle = '#a855f7';
+      for (const b of (a.bags || [])) {
+        const [sx, sy] = toScreen(b.position[0], b.position[1]);
+        ctx.fillRect(sx + zoom * 0.2, sy + zoom * 0.2, zoom * 0.6, zoom * 0.6);
+      }
+
+      // Gear
+      ctx.fillStyle = '#38bdf8';
+      for (const arr of [a.boots, a.belts, a.armors, a.caps]) {
+        for (const [x, y] of (arr || [])) {
+          const [sx, sy] = toScreen(x, y);
+          ctx.fillRect(sx + zoom * 0.3, sy + zoom * 0.3, zoom * 0.4, zoom * 0.4);
+        }
+      }
+
+      // Balls
+      ctx.fillStyle = '#ef4444';
+      for (const t of (a.traps || [])) {
+        const [sx, sy] = toScreen(t.position[0], t.position[1]);
+        ctx.beginPath();
+        ctx.arc(sx + zoom / 2, sy + zoom / 2, zoom * 0.42, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Planned paths
+      ctx.strokeStyle = 'rgba(34, 197, 94, 0.7)';
+      ctx.lineWidth = 2;
+      const mousePos = {};
+      for (const m of (a.mice || [])) mousePos[m.id] = m.position;
+      for (const cm of (cmd.mice || [])) {
+        if (!cm.path || !cm.path.length || !mousePos[cm.id]) continue;
+        ctx.beginPath();
+        const [sx0, sy0] = toScreen(mousePos[cm.id][0], mousePos[cm.id][1]);
+        ctx.moveTo(sx0 + zoom / 2, sy0 + zoom / 2);
+        for (const p of cm.path) {
+          const [sx, sy] = toScreen(p[0], p[1]);
+          ctx.lineTo(sx + zoom / 2, sy + zoom / 2);
+        }
+        ctx.stroke();
+      }
+
+      // Enemies
+      ctx.fillStyle = '#f43f5e';
+      for (const e of (a.enemy || [])) {
+        const [sx, sy] = toScreen(e.position[0], e.position[1]);
+        ctx.beginPath();
+        ctx.arc(sx + zoom / 2, sy + zoom / 2, zoom * 0.38, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Own mice
+      for (const m of (a.mice || [])) {
+        const [sx, sy] = toScreen(m.position[0], m.position[1]);
+        ctx.fillStyle = '#22c55e';
+        ctx.beginPath();
+        ctx.arc(sx + zoom / 2, sy + zoom / 2, zoom * 0.38, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '10px sans-serif';
+        ctx.fillText(`${m.hp}`, sx + 1, sy - 2);
+      }
+
+      // UI Sidebar
+      turnLabel.textContent = `Ход: ${a.turnNo ?? '?'} (${curIdx + 1}/${frames.length})`;
+      turnSlider.value = curIdx;
+      const totalCoins = (a.mice || []).reduce((s, m) => s + ((m.pocket && m.pocket.coins) || 0), 0);
+      statsEl.innerHTML = `
+        <div><span class="badge">roundId: ${a.roundId}</span> <span class="badge">calc: ${f.elapsedMs}ms</span></div>
+        <div>Мышей: ${(a.mice || []).length} | Врагов видно: ${(a.enemy || []).length} | Монет на руках: ${totalCoins}</div>
+      `;
+      miceListEl.innerHTML = (a.mice || []).map(m =>
+        `<div>• <b>${m.id.slice(0, 6)}</b> [${m.position}] hp:${m.hp} spd:${m.speed} 💰${m.pocket?.coins || 0} 🧀${m.pocket?.cheese || 0}</div>`
+      ).join('');
+      metaDumpEl.textContent = JSON.stringify({
+        moveStatus: f.moveStatus,
+        moveErrors: f.moveErrors,
+        trapEvents: a.trapEvents || [],
+        badMoves: (a.moves || []).filter(mv => !mv.completed || mv.reason)
+      }, null, 2);
+    }
+
+    fileInput.addEventListener('change', e => {
+      const file = e.target.files[0];
+      if (file) file.text().then(loadText);
+    });
+    document.body.addEventListener('dragover', e => e.preventDefault());
+    document.body.addEventListener('drop', e => {
+      e.preventDefault();
+      const file = e.dataTransfer.files[0];
+      if (file) file.text().then(loadText);
+    });
+    turnSlider.addEventListener('input', () => { curIdx = Number(turnSlider.value); draw(); });
+    document.getElementById('prevBtn').onclick = () => { if (curIdx > 0) { curIdx--; draw(); } };
+    document.getElementById('nextBtn').onclick = () => { if (curIdx < frames.length - 1) { curIdx++; draw(); } };
+    document.getElementById('resetViewBtn').onclick = () => { centerOnCur(); draw(); };
+    document.getElementById('playBtn').onclick = () => {
+      playing = !playing;
+      clearInterval(playTimer);
+      if (playing) {
+        playTimer = setInterval(() => {
+          if (curIdx < frames.length - 1) { curIdx++; draw(); }
+          else { playing = false; clearInterval(playTimer); }
+        }, 200);
+      }
+    };
+
+    canvas.addEventListener('mousedown', e => { dragging = true; dragX = e.clientX; dragY = e.clientY; });
+    window.addEventListener('mouseup', () => dragging = false);
+    window.addEventListener('mousemove', e => {
+      if (!dragging) return;
+      camX -= (e.clientX - dragX) / zoom;
+      camY -= (e.clientY - dragY) / zoom;
+      dragX = e.clientX; dragY = e.clientY;
+      draw();
+    });
+    canvas.addEventListener('wheel', e => {
+      e.preventDefault();
+      zoom = Math.max(4, Math.min(40, zoom * (e.deltaY < 0 ? 1.15 : 0.87)));
+      draw();
+    });
+  </script>
+</body>
+</html>

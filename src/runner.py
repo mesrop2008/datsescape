@@ -1,0 +1,330 @@
+"""Main game runner loop with JSONL logging, turn synchronization, and crash resilience."""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+import httpx
+
+from .client import ApiError, GameApiClient
+from .config import Settings
+from .models import CommandPlayer, PlayerResponse, RoundInfo
+from .strategy import BotStrategy
+
+logger = logging.getLogger("datsescape")
+
+
+def _safe_filename(name: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in name)
+
+
+def _estimate_turns_left(
+    state: PlayerResponse,
+    active_round: Optional[RoundInfo],
+    server_now: str,
+    fetched_at_monotonic: float,
+    default_total_turns: int,
+) -> int:
+    fallback = max(0, default_total_turns - state.turnNo)
+    if active_round is None or not active_round.endAt or not server_now or fetched_at_monotonic <= 0:
+        return fallback
+    try:
+        end_dt = datetime.fromisoformat(active_round.endAt.replace("Z", "+00:00"))
+        now_dt = datetime.fromisoformat(server_now.replace("Z", "+00:00"))
+        elapsed_since_fetch = max(0.0, time.monotonic() - fetched_at_monotonic)
+        sec_left = (end_dt - now_dt).total_seconds() - elapsed_since_fetch
+        if sec_left <= 0:
+            return fallback
+        return min(fallback, int(sec_left / 1.5))
+    except Exception:
+        return fallback
+
+
+class JsonlRoundLogger:
+    """Appends each turn's arena snapshot, sent command, and error events to logs/<roundId>.jsonl."""
+
+    def __init__(self, log_dir: Path) -> None:
+        self.log_dir = log_dir
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+
+    def write_turn(
+        self,
+        raw_arena: dict,
+        command: CommandPlayer,
+        move_status: int,
+        move_errors: list[str],
+        elapsed_ms: float,
+    ) -> None:
+        round_id = raw_arena.get("roundId", "unknown")
+        path = self.log_dir / f"{_safe_filename(str(round_id))}.jsonl"
+        record = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "roundId": round_id,
+            "turnNo": raw_arena.get("turnNo"),
+            "elapsedMs": round(elapsed_ms, 2),
+            "moveStatus": move_status,
+            "moveErrors": move_errors,
+            "arena": raw_arena,
+            "command": command.to_payload(),
+        }
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def write_event(self, round_id: str, event: str, detail: str) -> None:
+        if not round_id:
+            return
+        path = self.log_dir / f"{_safe_filename(str(round_id))}.jsonl"
+        record = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "roundId": round_id,
+            "event": event,
+            "detail": detail,
+        }
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+class BotRunner:
+    """Continuous game loop syncing with /api/rounds and /api/arena."""
+
+    def __init__(self, settings: Settings, client: Optional[GameApiClient] = None) -> None:
+        self.settings = settings
+        self.client = client or GameApiClient(
+            base_url=settings.base_url,
+            token=settings.token,
+            max_rps=settings.max_rps,
+        )
+        self.strategy = BotStrategy(
+            total_turns=settings.total_turns,
+            explicit_center=settings.center,
+            enable_ring_runner=settings.enable_ring_runner,
+        )
+        self.turn_logger = JsonlRoundLogger(settings.log_dir)
+        self._last_turn_key: Optional[tuple[str, int]] = None
+        self._active_round: Optional[RoundInfo] = None
+        self._server_now: str = ""
+        self._rounds_fetched_at: float = 0.0
+        self._last_rounds_poll: float = 0.0
+        self._tracked_round_id: str = ""
+        self._prev_coins_by_id: dict[str, int] = {}
+        self._est_evac_points: int = 0
+        self._evac_count: int = 0
+        self._pending_invalid_log_check: bool = False
+        self._last_api_logs_fetch_at: float = 0.0
+        self._seen_api_log_keys: set[tuple[str, str]] = set()
+
+    def _refresh_rounds_if_needed(self, force: bool = False) -> Optional[RoundInfo]:
+        now = time.monotonic()
+        if not force and (now - self._last_rounds_poll) < 60.0:
+            return self._active_round
+        self._last_rounds_poll = now
+        try:
+            rounds_resp = self.client.get_rounds()
+            self._server_now = rounds_resp.now
+            self._rounds_fetched_at = time.monotonic()
+            for rnd in rounds_resp.rounds:
+                if rnd.status.lower() == "active":
+                    self._active_round = rnd
+                    return rnd
+            self._active_round = None
+        except Exception as exc:
+            logger.warning("Could not fetch /api/rounds: %s", exc)
+        return self._active_round
+
+    def _maybe_fetch_invalid_api_logs(self, state: PlayerResponse, arena_received_at: float) -> None:
+        """Fetch GET /api/logs after move submission when reason='invalid' occurred, respecting 3 req/s."""
+        if not self._pending_invalid_log_check:
+            return
+        now = time.monotonic()
+        if (now - self._last_api_logs_fetch_at) < 1.5:
+            return
+        remaining_in_turn = state.nextTurnIn - (now - arena_received_at)
+        slot_wait = self.client.limiter.time_until_n_slots_free(1)
+        if remaining_in_turn <= 0.45 or slot_wait >= min(0.25, remaining_in_turn - 0.25):
+            return
+        self._pending_invalid_log_check = False
+        self._last_api_logs_fetch_at = now
+        try:
+            api_logs = self.client.get_logs()
+        except Exception as exc:
+            logger.warning("Could not fetch /api/logs after invalid move: %s", exc)
+            return
+        new_entries: list[dict[str, str]] = []
+        for entry in api_logs:
+            key = (entry.time, entry.message)
+            if key not in self._seen_api_log_keys:
+                self._seen_api_log_keys.add(key)
+                new_entries.append({"time": entry.time, "message": entry.message})
+        if new_entries:
+            for item in new_entries[-10:]:
+                logger.warning("API /api/logs [%s]: %s", item["time"], item["message"])
+            self.turn_logger.write_event(
+                state.roundId,
+                "api_logs_invalid",
+                json.dumps(new_entries[-20:], ensure_ascii=False),
+            )
+        if len(self._seen_api_log_keys) > 600:
+            self._seen_api_log_keys = set(list(self._seen_api_log_keys)[-300:])
+
+    def run_once(self) -> bool:
+        """Execute a single turn check + move cycle. Returns True if a move was submitted."""
+        try:
+            state, raw_arena = self.client.get_arena()
+            arena_received_at = time.monotonic()
+        except ApiError as exc:
+            logger.warning("Arena request returned %s", exc)
+            self.turn_logger.write_event(self._tracked_round_id, "arena_api_error", str(exc))
+            if exc.status_code == 429:
+                time.sleep(0.45)
+            elif exc.status_code >= 500:
+                time.sleep(0.35)
+            else:
+                self._refresh_rounds_if_needed(force=False)
+                time.sleep(0.8)
+            return False
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("Network/parse error on /api/arena: %s", exc)
+            self.turn_logger.write_event(self._tracked_round_id, "arena_net_error", str(exc))
+            self.client.reset_connection()
+            time.sleep(0.25)
+            return False
+
+        turn_key = (state.roundId, state.turnNo)
+        if turn_key == self._last_turn_key:
+            slot_wait = self.client.limiter.time_until_n_slots_free(2)
+            base_wait = (
+                max(0.05, min(state.nextTurnIn + 0.02, 0.55))
+                if state.nextTurnIn > 0
+                else 0.25
+            )
+            time.sleep(max(base_wait, min(slot_wait, 0.65)))
+            return False
+
+        # If turn almost expired on the wire (< 80ms), don't waste a rate-limit slot on a late POST.
+        if 0.0 < state.nextTurnIn < 0.08:
+            slot_wait = self.client.limiter.time_until_n_slots_free(2)
+            time.sleep(max(state.nextTurnIn + 0.03, min(slot_wait, 0.65)))
+            return False
+
+        if self._last_turn_key is not None and self._last_turn_key[0] != state.roundId:
+            logger.info(
+                "=== РАУНД %s ЗАВЕРШЁН (лог готов) -> НАЧАЛСЯ НОВЫЙ РАУНД %s ===",
+                self._last_turn_key[0],
+                state.roundId,
+            )
+        elif self._last_turn_key is None:
+            logger.info("=== СТАРТ РАУНДА %s ===", state.roundId)
+
+        invalid_moves = [mv for mv in state.moves if mv.reason == "invalid"]
+        if invalid_moves:
+            detail = "; ".join(
+                f"mouse={mv.mouseId} action={mv.action} req={mv.requested} steps={mv.steps}"
+                for mv in invalid_moves
+            )
+            logger.warning("Server returned reason='invalid' on turn %s: %s", state.turnNo, detail)
+            self.turn_logger.write_event(state.roundId, "invalid_move", detail)
+            self._pending_invalid_log_check = True
+
+        t0 = time.monotonic()
+        turns_left = _estimate_turns_left(
+            state,
+            self._active_round,
+            self._server_now,
+            self._rounds_fetched_at,
+            self.settings.total_turns,
+        )
+
+        try:
+            cmd = self.strategy.decide(state, turns_remaining_hint=turns_left)
+        except Exception as exc:
+            logger.exception("Strategy error on round %s turn %s: %s", state.roundId, state.turnNo, exc)
+            cmd = CommandPlayer(roundId=state.roundId, turnNo=state.turnNo, mice=[])
+
+        status = 0
+        errors: list[str] = []
+        if cmd.mice or cmd.recall:
+            try:
+                status, pub_err = self.client.send_move(cmd)
+                errors = pub_err.errors
+                if status >= 400 or errors:
+                    logger.warning(
+                        "Move response HTTP %s code=%s errors=%s", status, pub_err.code, errors
+                    )
+            except ApiError as exc:
+                status = exc.status_code
+                errors = [str(exc)]
+                logger.warning("API error sending move on turn %s: %s", state.turnNo, exc)
+                if exc.status_code == 429:
+                    time.sleep(0.4)
+            except Exception as exc:
+                errors = [str(exc)]
+                logger.warning("Failed sending move on turn %s: %s", state.turnNo, exc)
+                self.client.reset_connection()
+
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self._last_turn_key = turn_key
+        self.turn_logger.write_turn(raw_arena, cmd, status, errors, elapsed_ms)
+
+        # Refresh /api/rounds or /api/logs only AFTER sending move, and only when safe for rate limit.
+        self._maybe_fetch_invalid_api_logs(state, arena_received_at)
+        remaining_in_turn = state.nextTurnIn - (time.monotonic() - arena_received_at)
+        if remaining_in_turn > 0.75:
+            self._refresh_rounds_if_needed(force=False)
+
+        coins_carried = sum(m.pocket.coins for m in state.mice)
+        if state.roundId != self._tracked_round_id:
+            self._tracked_round_id = state.roundId
+            self._prev_coins_by_id = {}
+            self._est_evac_points = 0
+            self._evac_count = 0
+        for mv in state.moves:
+            if not mv.alive and mv.reason == "":
+                self._evac_count += 1
+                self._est_evac_points += 1 + self._prev_coins_by_id.get(mv.mouseId, 0) * 15
+        self._prev_coins_by_id = {m.id: m.pocket.coins for m in state.mice}
+
+        logger.info(
+            "round=%s turn=%d mice=%d enemies=%d coinsHeld=%d evacs=%d estPts=%d nextTurnIn=%.2fs calc=%.0fms",
+            state.roundId,
+            state.turnNo,
+            len(state.mice),
+            len(state.enemy),
+            coins_carried,
+            self._evac_count,
+            self._est_evac_points,
+            state.nextTurnIn,
+            elapsed_ms,
+        )
+
+        # If server already advanced turn, wait just until 2 rate-limit slots (GET+POST) are free
+        # so the next turn does not block inside SlidingWindowRateLimiter and cascade misses.
+        err_text = " ".join(errors).lower()
+        if "current turn is" in err_text:
+            slot_wait = self.client.limiter.time_until_n_slots_free(2)
+            if slot_wait > 0.01:
+                time.sleep(min(slot_wait, 0.65))
+            return True
+
+        # Account for elapsed calculation/network time since /api/arena was received.
+        remaining_in_turn = state.nextTurnIn - (time.monotonic() - arena_received_at)
+        if state.nextTurnIn > 0.0:
+            wait_for = max(0.04, min(remaining_in_turn - 0.05, 1.5))
+        else:
+            wait_for = 0.25
+        time.sleep(wait_for)
+        return True
+
+    def run_forever(self) -> None:
+        logger.info("Starting DatsEscape bot against %s", self.settings.base_url)
+        try:
+            while True:
+                self.run_once()
+        except KeyboardInterrupt:
+            logger.info("Bot stopped by user.")
+        finally:
+            self.client.close()

@@ -1,0 +1,207 @@
+"""Pydantic data models matching DatsEscape OpenAPI specification and rounds/logs APIs."""
+
+from __future__ import annotations
+
+from typing import Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+
+Coord = tuple[int, int]
+Facing = Literal["up", "down", "left", "right"]
+EquipKind = Literal["boots", "belt", "armor", "cap"]
+
+
+def to_coord(pair: list[int] | tuple[int, int]) -> Coord:
+    return (int(pair[0]), int(pair[1]))
+
+
+class MouseEquipment(BaseModel):
+    armor: int = 0
+    belt: int = 0
+    boots: int = 0
+    cap: int = 0
+
+
+class MousePocket(BaseModel):
+    cheese: int = 0
+    coins: int = 0
+
+
+class Mouse(BaseModel):
+    id: str
+    position: list[int]
+    facing: str = "up"
+    hp: int = 100
+    speed: int = 5
+    dashCooldown: int = 0
+    immunityTurns: int = 0
+    pocket: MousePocket = Field(default_factory=MousePocket)
+    equipment: MouseEquipment = Field(default_factory=MouseEquipment)
+
+    @property
+    def pos(self) -> Coord:
+        return to_coord(self.position)
+
+    @property
+    def max_coins(self) -> int:
+        return 5 + (2 if self.equipment.belt > 0 else 0)
+
+    @property
+    def max_cheese(self) -> int:
+        return 2 + (2 if self.equipment.belt > 0 else 0)
+
+    @property
+    def dash_range(self) -> int:
+        # Base dash range is 8 steps (+2 with boots).
+        return 8 + (2 if self.equipment.boots > 0 else 0)
+
+    @property
+    def boosted_dash_range(self) -> int:
+        # Boosted dash range is 11 steps (+2 with boots).
+        return 11 + (2 if self.equipment.boots > 0 else 0)
+
+
+class EnemyMouse(BaseModel):
+    id: str
+    teamId: str = ""
+    position: list[int]
+    facing: str = "up"
+    hp: int = 100
+    speed: int = 5
+    dashCooldown: int = 0
+    immunityTurns: int = 0
+    pocket: MousePocket = Field(default_factory=MousePocket)
+    equipment: MouseEquipment = Field(default_factory=MouseEquipment)
+    seenBy: list[str] = Field(default_factory=list)
+    walked: list[list[int]] = Field(default_factory=list)
+
+    @property
+    def pos(self) -> Coord:
+        return to_coord(self.position)
+
+
+class LootBag(BaseModel):
+    position: list[int]
+    coins: int = 0
+    cheese: int = 0
+    armor: int = 0
+    belt: int = 0
+    boots: int = 0
+    cap: int = 0
+
+    @property
+    def pos(self) -> Coord:
+        return to_coord(self.position)
+
+
+class VisibleTrap(BaseModel):
+    type: str = "ball"
+    position: list[int]
+    facing: str = "up"
+    active: bool = True
+
+    @property
+    def pos(self) -> Coord:
+        return to_coord(self.position)
+
+
+class TrapEvent(BaseModel):
+    mouseId: str
+    position: list[int]
+    type: str
+
+    @property
+    def pos(self) -> Coord:
+        return to_coord(self.position)
+
+
+class MoveResult(BaseModel):
+    mouseId: str
+    action: str = "wait"
+    alive: bool = True
+    completed: bool = True
+    facing: str = "up"
+    position: list[int] = Field(default_factory=list)
+    reason: str = ""
+    requested: int = 0
+    steps: int = 0
+
+
+class PlayerResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    roundId: str
+    turnNo: int = 0
+    nextTurnIn: float = 0.0
+    mice: list[Mouse] = Field(default_factory=list)
+    enemy: list[EnemyMouse] = Field(default_factory=list)
+    cells: list[list[int]] = Field(default_factory=list)
+    walls: list[list[int]] = Field(default_factory=list)
+    coins: list[list[int]] = Field(default_factory=list)
+    cheese: list[list[int]] = Field(default_factory=list)
+    bags: list[LootBag] = Field(default_factory=list)
+    armors: list[list[int]] = Field(default_factory=list)
+    belts: list[list[int]] = Field(default_factory=list)
+    boots: list[list[int]] = Field(default_factory=list)
+    caps: list[list[int]] = Field(default_factory=list)
+    traps: list[VisibleTrap] = Field(default_factory=list)
+    trapEvents: list[TrapEvent] = Field(default_factory=list)
+    moves: list[MoveResult] = Field(default_factory=list)
+
+
+class CommandMouse(BaseModel):
+    id: str
+    path: Optional[list[list[int]]] = None
+    facing: Optional[str] = None
+    heal: Optional[int] = None
+    target: Optional[str] = None
+    boost: Optional[bool] = None
+    equip: Optional[list[str]] = None
+
+    def to_payload(self) -> dict:
+        return self.model_dump(exclude_none=True)
+
+
+class CommandPlayer(BaseModel):
+    roundId: str
+    turnNo: int
+    mice: list[CommandMouse] = Field(default_factory=list)
+    recall: Optional[bool] = None
+    changeRespawn: Optional[bool] = None
+
+    def to_payload(self) -> dict:
+        payload: dict = {
+            "roundId": self.roundId,
+            "turnNo": self.turnNo,
+            "mice": [m.to_payload() for m in self.mice],
+        }
+        if self.recall is not None:
+            payload["recall"] = self.recall
+        if self.changeRespawn is not None:
+            payload["changeRespawn"] = self.changeRespawn
+        return payload
+
+
+class PublicError(BaseModel):
+    code: int = 0
+    errors: list[str] = Field(default_factory=list)
+
+
+class LogMessage(BaseModel):
+    time: str = ""
+    message: str = ""
+
+
+class RoundInfo(BaseModel):
+    name: str = ""
+    status: str = ""
+    startAt: str = ""
+    endAt: str = ""
+    duration: int = 0
+    repeat: int = 0
+
+
+class RoundsResponse(BaseModel):
+    eventId: str = ""
+    now: str = ""
+    rounds: list[RoundInfo] = Field(default_factory=list)
