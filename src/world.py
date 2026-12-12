@@ -86,6 +86,8 @@ class WorldMemory:
     map_size: Optional[tuple[int, int]] = None
     outer_ring_only_mode: bool = False
     convoy_mode: bool = False
+    delivery_mode: bool = False
+    confirmed_exits: set[Coord] = field(default_factory=set)
 
     # Incremental map, verified-safe, dead-end, and frontier sets
     walkable_cells: set[Coord] = field(default_factory=set)
@@ -263,6 +265,7 @@ class WorldMemory:
         self._ring_walkable_sq = -1.0
         self._ring_walkable_len = -1
         self.evac_cells.clear()
+        self.confirmed_exits.clear()
         self.inward_dir = (0, 0)
         self._min_x = 10**9
         self._max_x = -(10**9)
@@ -402,6 +405,9 @@ class WorldMemory:
                         or tpos in self.ball_danger_cells
                         or any(self._same_ball_corridor(bp, bf, tpos, bf) for bp, bf in visible_ball_corridors)
                     )
+                    if self.delivery_mode and mv.alive:
+                        # A surviving ball strike doesn't truncate movement.
+                        is_ball_hit = False
                     if is_ball_hit:
                         self.ball_hotspots[tpos] = turn + 10
                     else:
@@ -414,7 +420,7 @@ class WorldMemory:
                     exit_pos = to_coord(mv.position) if mv.position else None
                     self._record_teleport_outcome(entry, exit_pos, turn)
 
-            if mv.steps > 0 and mv.facing in ("up", "down") and 1 <= mv.steps <= len(planned):
+            if mv.action == "move" and mv.steps > 0 and mv.facing in ("up", "down") and 1 <= mv.steps <= len(planned):
                 end_pos = planned[mv.steps - 1]
                 prev_pos = (
                     planned[mv.steps - 2]
@@ -428,7 +434,7 @@ class WorldMemory:
                         self.y_sign_locked = True
 
         # 2. Infer y_up_sign from vertical visibility if not yet locked.
-        if not self.y_sign_locked and state.mice:
+        if not self.delivery_mode and not self.y_sign_locked and state.mice:
             self._infer_y_sign(state)
 
         # 3. Handle empty alive-mice pause turns cleanly.
@@ -494,13 +500,15 @@ class WorldMemory:
             for m in state.mice:
                 p = m.pos
                 self.mouse_spawn_pos[m.id] = p
-                self.spawn_cells.add(p)
-                self.current_wave_spawn_cells.add(p)
+                if not self.delivery_mode or m.immunityTurns == 0:
+                    self.spawn_cells.add(p)
+                    self.current_wave_spawn_cells.add(p)
                 self.blocked_spawn_cells.discard(p)
         self.prev_mouse_ids = cur_ids
 
         # 5. Update map geometry and incremental frontier caches in O(|new_cells|).
         cur_cells = {to_coord(c) for c in state.cells}
+        cur_cells.update(map(to_coord, state.evacuationCells))
         cur_walls = {to_coord(w) for w in state.walls}
         self.visible_now = cur_cells | cur_walls
 
@@ -548,6 +556,15 @@ class WorldMemory:
                 self._mark_verified_safe(to_coord(wp))
             self._mark_verified_safe(e.pos)
 
+        if self.delivery_mode:
+            # An executed step is also map evidence. In particular, corners
+            # behind the mouse may never occur in the current half-plane.
+            cur_cells.update(self.verified_safe_cells - self.walkable_cells)
+            cur_cells.update(self.known_traps | self.known_teleports)
+            cur_cells.update(m.pos for m in state.mice)
+            cur_cells.update(b.pos for b in state.bags)
+            cur_cells.update(map(to_coord, state.coins))
+            cur_cells.update(map(to_coord, state.cheese))
         dead_end_seeds = self._update_geometry_and_frontiers_incremental(
             cur_cells=cur_cells,
             cur_walls=cur_walls,
@@ -565,7 +582,7 @@ class WorldMemory:
         if self.evac_cells:
             self.dead_ends.difference_update(self.evac_cells)
 
-        if dead_end_seeds or trap_hit_cells_this_turn or newly_blocked_static:
+        if not self.delivery_mode and (dead_end_seeds or trap_hit_cells_this_turn or newly_blocked_static):
             all_seeds = set(dead_end_seeds)
             for tc in trap_hit_cells_this_turn | newly_blocked_static:
                 for dx, dy in _ORTHO_OFFSETS:
@@ -744,7 +761,7 @@ class WorldMemory:
     ) -> None:
         if exit_pos is not None:
             self.teleport_all_links[entry] = exit_pos
-        if self.outer_ring_only_mode:
+        if self.outer_ring_only_mode or self.delivery_mode:
             # In Wolfpack mode, teleports risk throwing mice off-pack or into inner labyrinth; block entry unless strictly on ring shortcut
             self.teleport_links.pop(entry, None)
             self._record_known_trap(entry, "teleport", turn)
@@ -764,7 +781,7 @@ class WorldMemory:
             self._record_known_trap(entry, "teleport", turn)
 
     def _reevaluate_teleport_shortcuts(self, turn: int) -> None:
-        if self.outer_ring_only_mode:
+        if self.outer_ring_only_mode or self.delivery_mode:
             return
         center = self.estimated_center
         if center is None or not self.teleport_all_links:
@@ -882,6 +899,9 @@ class WorldMemory:
             if y > self._max_y:
                 self._max_y = y
 
+        if self.delivery_mode:
+            # The delivery planner checks frontier neighbours on its own BFS.
+            return set()
         walkable = self.walkable_cells
         known = self.known_cells
         raw_check: set[Coord] = set(new_walkable)
@@ -1482,7 +1502,13 @@ class WorldMemory:
     def _extract_api_map_hints(self, state: PlayerResponse) -> None:
         """Read evacCells or size=[W, H] from server response."""
         extra = getattr(state, "model_extra", None) or {}
-        for key in ("evacCells", "evacuationCells", "exitCells", "exits", "evacuation", "exit"):
+        # Only a visible subset is returned. A guessed centre is never
+        # evidence that an entire 5x5 square can be used for evacuation.
+        if state.evacuationCells:
+            self.confirmed_exits.update(map(to_coord, state.evacuationCells))
+        if self.confirmed_exits:
+            self.evac_cells = self.confirmed_exits.copy()
+        for key in ("evacCells", "exitCells", "exits", "evacuation", "exit"):
             val = extra.get(key)
             if isinstance(val, list) and val:
                 if isinstance(val[0], (list, tuple)) and len(val[0]) >= 2:

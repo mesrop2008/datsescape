@@ -4,11 +4,17 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Coord = tuple[int, int]
 Facing = Literal["up", "down", "left", "right"]
 EquipKind = Literal["boots", "belt", "armor", "cap"]
+BASE_SPEED = 8
+BASE_DASH = 11
+BOOTS_BONUS = 2
+BOOST_BONUS = 3
+MAX_SPEED = BASE_SPEED + BOOTS_BONUS
+MAX_DASH = BASE_DASH + BOOTS_BONUS + BOOST_BONUS
 
 BASE_MOUSE_SPEED = 8
 BASE_DASH_RANGE = 11
@@ -43,6 +49,13 @@ class Mouse(BaseModel):
     pocket: MousePocket = Field(default_factory=MousePocket)
     equipment: MouseEquipment = Field(default_factory=MouseEquipment)
 
+    @model_validator(mode="after")
+    def infer_missing_speed(self):
+        # The API already includes boots. Only infer their bonus for a missing field.
+        if "speed" not in self.model_fields_set and self.equipment.boots:
+            self.speed = MAX_SPEED
+        return self
+
     @property
     def pos(self) -> Coord:
         return to_coord(self.position)
@@ -66,8 +79,7 @@ class Mouse(BaseModel):
         return self.dash_range + BOOST_DASH_BONUS
 
 
-class EnemyMouse(BaseModel):
-    id: str
+class EnemyMouse(Mouse):
     teamId: str = ""
     position: list[int]
     facing: str = "up"
@@ -81,8 +93,8 @@ class EnemyMouse(BaseModel):
     walked: list[list[int]] = Field(default_factory=list)
 
     @property
-    def pos(self) -> Coord:
-        return to_coord(self.position)
+    def max_dash(self) -> int:
+        return self.boosted_dash_range if self.pocket.cheese else self.dash_range
 
     @property
     def dash_range(self) -> int:
@@ -157,6 +169,7 @@ class PlayerResponse(BaseModel):
     nextTurnIn: float = 0.0
     mice: list[Mouse] = Field(default_factory=list)
     enemy: list[EnemyMouse] = Field(default_factory=list)
+    evacuationCells: list[list[int]] = Field(default_factory=list)
     cells: list[list[int]] = Field(default_factory=list)
     walls: list[list[int]] = Field(default_factory=list)
     coins: list[list[int]] = Field(default_factory=list)
@@ -169,6 +182,7 @@ class PlayerResponse(BaseModel):
     @field_validator(
         "mice",
         "enemy",
+        "evacuationCells",
         "cells",
         "walls",
         "coins",
@@ -182,6 +196,16 @@ class PlayerResponse(BaseModel):
     @classmethod
     def _none_to_empty_list(cls, v: object) -> object:
         return [] if v is None else v
+
+    def evacuated_ids(self) -> set[str]:
+        """moves.alive is sampled before evacuation, mice after evacuation."""
+        survivors = {m.id for m in self.mice}
+        return {
+            mv.mouseId for mv in self.moves
+            if mv.alive and mv.mouseId not in survivors
+            and mv.action != "recall" and mv.reason not in ("recalled", "dead", "invalid")
+            and "alive" in mv.model_fields_set
+        }
 
 
 class CommandMouse(BaseModel):

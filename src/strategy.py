@@ -9,7 +9,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
-from .models import CommandMouse, CommandPlayer, Coord, EnemyMouse, LootBag, Mouse, PlayerResponse
+from .models import MAX_SPEED, CommandMouse, CommandPlayer, Coord, EnemyMouse, LootBag, Mouse, PlayerResponse
 from .pathfinding import (
     ORTHO_DIRS,
     LocalScanResult,
@@ -560,11 +560,9 @@ class BotStrategy:
             self._prev_lethal_dashes.clear()
 
         cur_alive = len(state.mice)
-        for mv in state.moves:
-            if not mv.alive and mv.reason == "":
-                self.wave_evacuated_count += 1
-        if self._prev_alive_count > cur_alive:
-            self._wave_losses += self._prev_alive_count - cur_alive
+        evacuated = len(state.evacuated_ids())
+        self.wave_evacuated_count += evacuated
+        self._wave_losses += max(0, self._prev_alive_count - cur_alive - evacuated)
         if cur_alive == 0 and self._wave_losses > 0 and self.estimated_score > 0:
             penalty = math.ceil(self.estimated_score * 0.005 * self._wave_losses)
             self.estimated_score = max(0, self.estimated_score - penalty)

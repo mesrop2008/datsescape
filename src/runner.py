@@ -13,6 +13,7 @@ import httpx
 
 from .client import ApiError, GameApiClient
 from .config import Settings
+from .delivery import DeliveryStrategy
 from .models import CommandPlayer, PlayerResponse, RoundInfo
 from .strategy import BotStrategy
 
@@ -107,10 +108,10 @@ class BotRunner:
             token=settings.token,
             max_rps=settings.max_rps,
         )
-        self.strategy = BotStrategy(
-            total_turns=settings.total_turns,
-            explicit_center=settings.center,
-            enable_ring_runner=settings.enable_ring_runner,
+        self.strategy = (
+            BotStrategy(settings.total_turns, settings.center, enable_ring_runner=True)
+            if settings.enable_ring_runner
+            else DeliveryStrategy(settings.total_turns, settings.center)
         )
         self.turn_logger = JsonlRoundLogger(settings.log_dir)
         self._last_turn_key: Optional[tuple[str, int]] = None
@@ -261,7 +262,8 @@ class BotRunner:
         errors: list[str] = []
         move_ms = 0.0
         move_limit_ms = 0.0
-        if cmd.mice or cmd.recall:
+        # A missing command means wait. The server rejects a batch of bare IDs.
+        if cmd.recall or any(m.path or m.facing or m.heal for m in cmd.mice):
             move_t0 = time.monotonic()
             try:
                 status, pub_err = self.client.send_move(cmd)
@@ -311,10 +313,9 @@ class BotRunner:
             self._prev_coins_by_id = {}
             self._est_evac_points = 0
             self._evac_count = 0
-        for mv in state.moves:
-            if not mv.alive and mv.reason == "":
-                self._evac_count += 1
-                self._est_evac_points += 1 + self._prev_coins_by_id.get(mv.mouseId, 0) * 15
+        for mouse_id in state.evacuated_ids():
+            self._evac_count += 1
+            self._est_evac_points += 1 + self._prev_coins_by_id.get(mouse_id, 0) * 15
         self._prev_coins_by_id = {m.id: m.pocket.coins for m in state.mice}
 
         logger.info(
