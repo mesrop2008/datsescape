@@ -2796,7 +2796,7 @@ class TestWolfpackRefinements(unittest.TestCase):
                 "size": [823, 823],
                 "cells": cells,
                 "coins": [[417, 803]],
-                "belts": [[417, 802]],
+                "bags": [{"position": [417, 802], "belt": 1}],
                 "cheese": [[418, 803]],
                 "mice": [{"id": "m1", "position": [415, 803], "facing": "right", "hp": 100, "speed": 5, "pocket": {"coins": 0, "cheese": 0}}],
             }
@@ -2877,6 +2877,201 @@ class TestWolfpackRefinements(unittest.TestCase):
         self.assertNotIn((12, 10), world.known_traps)
         self.assertIn((14, 10), world.known_traps)
         self.assertEqual(world.hidden_traps[(14, 10)].reactivate_turn, 16)
+
+
+class TestPatchCompatibility(unittest.TestCase):
+    def test_patch_loot_2elem_null_trapevents_and_bag_no_loop(self) -> None:
+        # 1) 2-element coins/cheese, null trapEvents, missing boots/armors, and mystery bag pickup (<=3 detour)
+        cells = [[x, y] for x in range(415, 435) for y in range(801, 806)]
+        strat = BotStrategy(explicit_center=(411, 411))
+        s1 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-patch-bag",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "coins": [[417, 804], [417, 804]],
+                "cheese": [[419, 805]],
+                "bags": [{"position": [421, 803]}],
+                "trapEvents": None,
+                "mice": [{"id": "m1", "position": [418, 803], "facing": "right", "speed": 5, "hp": 100}],
+            }
+        )
+        self.assertEqual(s1.trapEvents, [])
+        cmd1 = strat.decide(s1)
+        self.assertEqual(strat.world.coins[(417, 804)], 2)
+        self.assertEqual(strat.world.cheese[(419, 805)], 1)
+        # Bag [421, 803] is 3 steps away -> mouse ends strictly on bag cell
+        self.assertIsNotNone(cmd1.mice[0].path)
+        self.assertEqual(cmd1.mice[0].path[-1], [421, 803])
+
+        # 2) Anti-loop: mouse stood on bag [421, 803], bag stayed (only coins or already-owned slot) -> ignored next turn!
+        s2 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-patch-bag",
+                "turnNo": 21,
+                "size": [823, 823],
+                "cells": cells,
+                "bags": [{"position": [421, 803], "coins": 3}],
+                "mice": [{"id": "m1", "position": [421, 803], "facing": "right", "speed": 5, "hp": 100}],
+            }
+        )
+        cmd2 = strat.decide(s2)
+        self.assertTrue(cmd2.mice[0].path)
+        self.assertNotEqual(cmd2.mice[0].path[-1], [421, 803])
+
+        # Turn 22: mouse moved away and bag appears as all-zeros from afar -> must NOT loop back onto checked bag!
+        m1_next = cmd2.mice[0].path[-1]
+        s3 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-patch-bag",
+                "turnNo": 22,
+                "size": [823, 823],
+                "cells": cells,
+                "bags": [{"position": [421, 803]}],
+                "mice": [{"id": "m1", "position": m1_next, "facing": "right", "speed": 5, "hp": 100}],
+            }
+        )
+        cmd3 = strat.decide(s3)
+        if cmd3.mice[0].path:
+            self.assertNotEqual(cmd3.mice[0].path[-1], [421, 803])
+
+    def test_patch_ball_speed6_segment_evasion_and_inactive_ignored(self) -> None:
+        # Ball at [426, 803] facing left with active=False must still be treated as active speed=6!
+        # Mouse at [421, 804] would cross row 803 if safe, so it must NOT step onto [420..426, 803] or intersect it.
+        cells = [[x, y] for x in range(415, 435) for y in range(801, 806)]
+        walls = [[428, 803]]
+        strat = BotStrategy(explicit_center=(411, 411))
+        s = PlayerResponse.model_validate(
+            {
+                "roundId": "r-ball6",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "walls": walls,
+                "traps": [{"type": "ball", "position": [426, 803], "facing": "left", "active": False}],
+                "mice": [{"id": "m1", "position": [421, 804], "facing": "up", "speed": 5, "hp": 100}],
+            }
+        )
+        cmd = strat.decide(s)
+        ball_seg = {(x, 803) for x in range(420, 427)}
+        self.assertTrue(ball_seg.issubset(strat.world.ball_danger_cells))
+        if cmd.mice[0].path:
+            for step in cmd.mice[0].path:
+                self.assertNotIn((step[0], step[1]), strat.world.ball_danger_cells)
+
+    def test_patch_squad7_parallel_volleys_and_compass_formation(self) -> None:
+        cells = [[x, y] for x in range(410, 455) for y in range(800, 807)]
+        walls = [[x, 799] for x in range(410, 455)] + [[x, 807] for x in range(410, 455)]
+        # 1) 7 mice: 3 oneshot e1 (hp=100), remaining 4 (including overflow/same-facing reserve!) oneshot e2 (hp=100)
+        mice7 = [
+            {"id": "m0", "position": [417, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+            {"id": "m1", "position": [421, 801], "facing": "down", "hp": 100, "dashCooldown": 0},
+            {"id": "m2", "position": [421, 805], "facing": "up", "hp": 100, "dashCooldown": 0},
+            {"id": "m3", "position": [430, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+            {"id": "m4", "position": [434, 801], "facing": "down", "hp": 100, "dashCooldown": 0},
+            {"id": "m5", "position": [434, 805], "facing": "up", "hp": 100, "dashCooldown": 0},
+            {"id": "m6", "position": [438, 803], "facing": "left", "hp": 100, "dashCooldown": 0},
+        ]
+        enemies2 = [
+            {"id": "e1", "teamId": "tA", "position": [421, 803], "facing": "right", "hp": 100, "dashCooldown": 1, "seenBy": ["m0", "m1", "m2"]},
+            {"id": "e2", "teamId": "tB", "position": [434, 803], "facing": "right", "hp": 100, "dashCooldown": 1, "seenBy": ["m3", "m4", "m5", "m6"]},
+        ]
+        s_vol = PlayerResponse.model_validate(
+            {"roundId": "r-7vol", "turnNo": 20, "size": [823, 823], "cells": cells, "mice": mice7, "enemy": enemies2}
+        )
+        cmd_vol = BotStrategy(explicit_center=(411, 411)).decide(s_vol)
+        d1 = [c for c in cmd_vol.mice if c.target == "e1"]
+        d2 = [c for c in cmd_vol.mice if c.target == "e2"]
+        self.assertGreaterEqual(len(d1), 3)
+        self.assertGreaterEqual(len(d2), 3)
+        self.assertEqual(len(d1) + len(d2), 6)
+
+        # 2) Compass Formation with 7 mice uses all 3 lanes & distinct facings
+        mice7_pat = [
+            {"id": f"p{i}", "position": [425 + (i // 3) * 2, 801 + (i % 4)], "facing": "right", "speed": 5, "hp": 100}
+            for i in range(7)
+        ]
+        strat_c7 = BotStrategy(explicit_center=(411, 411))
+        lanes = strat_c7._compute_compass_lanes(
+            PlayerResponse.model_validate({"roundId": "r-c7", "turnNo": 1, "mice": mice7_pat}).mice,
+            (411, 411),
+            392.0,
+        )
+        self.assertEqual(set(lanes.values()), {"CENTER", "OUTER", "INNER"})
+        cmd_p7 = strat_c7.decide(
+            PlayerResponse.model_validate(
+                {"roundId": "r-c7", "turnNo": 20, "size": [823, 823], "cells": cells, "walls": walls, "mice": mice7_pat}
+            )
+        )
+        self.assertEqual(len(cmd_p7.mice), 7)
+
+    def test_patch_immunity_up_to_8_and_recall_gt2(self) -> None:
+        cells = [[x, y] for x in range(415, 435) for y in range(801, 806)]
+        # 1) immunityTurns == 8 bans walked[:3], no dash and no target lock
+        strat = BotStrategy(explicit_center=(411, 411))
+        s8 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-imm8",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [{"id": "m1", "position": [418, 803], "facing": "right", "hp": 100, "dashCooldown": 0}],
+                "enemy": [
+                    {
+                        "id": "e_imm8",
+                        "position": [424, 803],
+                        "facing": "right",
+                        "hp": 20,
+                        "immunityTurns": 8,
+                        "seenBy": ["m1"],
+                        "walked": [[421, 803], [422, 803], [423, 803], [424, 803]],
+                    }
+                ],
+            }
+        )
+        cmd8 = strat.decide(s8)
+        self.assertIsNone(cmd8.mice[0].target)
+        self.assertNotEqual(strat.primary_target_id, "e_imm8")
+        self.assertIn((421, 803), strat.world.blocked_spawn_cells)
+        self.assertIn((423, 803), strat.world.blocked_spawn_cells)
+
+        # 2) immunityTurns == 2: no dash spent, but pursuit/setup starts!
+        s2 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-imm2",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [{"id": "m1", "position": [416, 803], "facing": "left", "hp": 100, "dashCooldown": 0}],
+                "enemy": [{"id": "e_imm2", "position": [425, 803], "facing": "right", "hp": 40, "immunityTurns": 2, "seenBy": ["m1"]}],
+            }
+        )
+        strat2 = BotStrategy(explicit_center=(411, 411))
+        cmd2 = strat2.decide(s2)
+        self.assertIsNone(cmd2.mice[0].target)
+        self.assertEqual(strat2.primary_target_id, "e_imm2")
+        self.assertTrue(cmd2.mice[0].path)
+
+        # 3) > 2 alive mice never triggers recall even when all hp <= 30 and cheese == 0
+        strat_r3 = BotStrategy(explicit_center=(411, 411))
+        for t in (100, 101, 102):
+            cmd_r3 = strat_r3.decide(
+                PlayerResponse.model_validate(
+                    {
+                        "roundId": "r-no-recall-3",
+                        "turnNo": t,
+                        "size": [823, 823],
+                        "cells": [[20, 411], [21, 411], [22, 411]],
+                        "mice": [
+                            {"id": f"m{i}", "position": [20 + i, 411], "hp": 20, "pocket": {"cheese": 0}}
+                            for i in range(3)
+                        ],
+                    }
+                ),
+                turns_remaining_hint=100,
+            )
+            self.assertFalse(bool(cmd_r3.recall))
 
 
 if __name__ == "__main__":

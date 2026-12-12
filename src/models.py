@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Coord = tuple[int, int]
 Facing = Literal["up", "down", "left", "right"]
@@ -89,6 +89,11 @@ class LootBag(BaseModel):
     boots: int = 0
     cap: int = 0
 
+    @field_validator("coins", "cheese", "armor", "belt", "boots", "cap", mode="before")
+    @classmethod
+    def _none_to_zero(cls, v: object) -> object:
+        return 0 if v is None else v
+
     @property
     def pos(self) -> Coord:
         return to_coord(self.position)
@@ -140,13 +145,26 @@ class PlayerResponse(BaseModel):
     coins: list[list[int]] = Field(default_factory=list)
     cheese: list[list[int]] = Field(default_factory=list)
     bags: list[LootBag] = Field(default_factory=list)
-    armors: list[list[int]] = Field(default_factory=list)
-    belts: list[list[int]] = Field(default_factory=list)
-    boots: list[list[int]] = Field(default_factory=list)
-    caps: list[list[int]] = Field(default_factory=list)
     traps: list[VisibleTrap] = Field(default_factory=list)
     trapEvents: list[TrapEvent] = Field(default_factory=list)
     moves: list[MoveResult] = Field(default_factory=list)
+
+    @field_validator(
+        "mice",
+        "enemy",
+        "cells",
+        "walls",
+        "coins",
+        "cheese",
+        "bags",
+        "traps",
+        "trapEvents",
+        "moves",
+        mode="before",
+    )
+    @classmethod
+    def _none_to_empty_list(cls, v: object) -> object:
+        return [] if v is None else v
 
 
 class CommandMouse(BaseModel):

@@ -601,7 +601,7 @@ class BotStrategy:
                 cw_score = 0.0
                 ccw_score = 0.0
                 for e in ring_enemies:
-                    if e.immunityTurns >= 2:
+                    if e.immunityTurns > 2:
                         continue
                     te = math.atan2(e.pos[1] - cy, e.pos[0] - cx)
                     dth = _wrap_angle(te - theta_pack)
@@ -942,7 +942,7 @@ class BotStrategy:
 
         candidates: list[FocusTargetPlan] = []
         for enemy in ring_enemies:
-            if enemy.immunityTurns >= 2:
+            if enemy.immunityTurns > 2:
                 continue
             if forced_march_active and center is not None and ring_r is not None:
                 te = math.atan2(enemy.pos[1] - center[1], enemy.pos[0] - center[0])
@@ -1087,6 +1087,7 @@ class BotStrategy:
                     if key_dc < key_cur:
                         slot_winners[dc.side_slot] = dc
             unique_dashers = sorted(slot_winners.values(), key=lambda dc: dc.pre_cell_score, reverse=True)
+            all_dashers_sorted = sorted(dash_cands, key=lambda dc: dc.pre_cell_score, reverse=True)
 
             # Pessimistic armor absorption: armor breaks on 1 strike (worst-case strongest hit absorbed)
             sorted_asc = sorted(dc.damage for dc in unique_dashers)
@@ -1098,8 +1099,13 @@ class BotStrategy:
             guaranteed_kill = enemy.immunityTurns == 0 and total_dmg >= enemy.hp
 
             dist_pack = manhattan(enemy.pos, pack_center)
-            if enemy.immunityTurns == 1:
-                score = 80.0 - dist_pack * 3.5 + (40.0 if enemy.hp <= 50 else 0.0)
+            if enemy.immunityTurns in (1, 2):
+                score = (
+                    80.0
+                    - dist_pack * 3.5
+                    - (enemy.immunityTurns - 1) * 25.0
+                    + (40.0 if enemy.hp <= 50 else 0.0)
+                )
             else:
                 score = 200.0 - dist_pack * 5.0
                 if guaranteed_kill:
@@ -1142,7 +1148,7 @@ class BotStrategy:
                     enemy=enemy,
                     predicted_pos=pred_pos,
                     score=score,
-                    dashers=unique_dashers,
+                    dashers=all_dashers_sorted,
                     total_post_armor_dmg=total_dmg,
                     guaranteed_kill=guaranteed_kill,
                     nearby_enemy_allies=nearby_allies,
@@ -1837,11 +1843,11 @@ class BotStrategy:
                 alt = min(
                     focus_plans[1 : min(4, len(focus_plans))],
                     key=lambda p: (
-                        p.enemy.immunityTurns >= 2,
+                        p.enemy.immunityTurns > 2,
                         manhattan(mouse.pos, p.enemy.pos) - (3 if p.enemy.hp <= 50 else 0),
                     ),
                 )
-                if alt.enemy.immunityTurns <= 1 and manhattan(mouse.pos, alt.enemy.pos) <= 24:
+                if alt.enemy.immunityTurns <= 2 and manhattan(mouse.pos, alt.enemy.pos) <= 24:
                     target_plan = alt
 
             enemy = target_plan.enemy
@@ -1851,7 +1857,7 @@ class BotStrategy:
                 or (
                     not target_plan.guaranteed_kill
                     and dist_e <= 40
-                    and (enemy.immunityTurns == 0 or dist_e <= 12)
+                    and (enemy.immunityTurns <= 2 or dist_e <= 12)
                 )
             )
             max_pack_slack = 8.0 + 0.4 * len(state.mice)
@@ -2214,7 +2220,7 @@ class BotStrategy:
         doomed_enemy_ids: Optional[set[str]] = None,
         kite_danger_ranges: Optional[list[tuple[Coord, int]]] = None,
     ) -> Optional[list[Coord]]:
-        """Pick up cheese or combat bags (boots/armor) on the outer ring (<= 5 steps), stopping strictly on item cell."""
+        """Pick up cheese (<= 5 steps) or bags (<= 3 steps) on the outer ring, ending strictly on item cell."""
         if self.world.is_forbidden_labyrinth(mouse.pos) or mouse.pos in self.world.ball_danger_cells:
             return None
         fragile = mouse.hp <= 50 and mouse.equipment.cap == 0
@@ -2223,12 +2229,15 @@ class BotStrategy:
         )
         need_boots = mouse.equipment.boots == 0
         need_armor = mouse.equipment.armor == 0
-        if not (need_cheese or need_boots or need_armor):
+        need_cap = mouse.equipment.cap == 0
+        if not (need_cheese or need_boots or need_armor or need_cap):
             return None
 
         doomed_ids = doomed_enemy_ids or set()
         k_ranges = kite_danger_ranges or []
-        max_detour = min(5, mouse.speed)
+        cur_turn = self.world.last_update_turn
+        bag_max_detour = min(3, mouse.speed)
+        cheese_max_detour = min(5, mouse.speed)
         cx, cy = center if center is not None else mouse.pos
         enemy_set = {e.pos for e in ring_enemies}
         live_threats = [
@@ -2242,7 +2251,7 @@ class BotStrategy:
         best_c: Optional[Coord] = None
         best_score = 0.0
 
-        def _eval_cand(c: Coord, val: float) -> None:
+        def _eval_cand(c: Coord, val: float, detour_cap: int) -> None:
             nonlocal best_c, best_score
             if (
                 c in claimed_loot
@@ -2252,7 +2261,7 @@ class BotStrategy:
             ):
                 return
             d = scan.dist.get(c)
-            if d is None or d == 0 or d > max_detour:
+            if d is None or d == 0 or d > detour_cap:
                 return
             if self.world.is_forbidden_labyrinth(c):
                 return
@@ -2270,17 +2279,15 @@ class BotStrategy:
                 best_score = sc
                 best_c = c
 
-        if need_boots:
-            for p in self.world.boots:
-                _eval_cand(p, 52.0)
-        if need_armor:
-            for p in self.world.armors:
-                _eval_cand(p, 48.0)
         if need_cheese:
             for p in self.world.cheese:
-                _eval_cand(p, 42.0 if mouse.hp < 85 else 28.0)
+                _eval_cand(p, 42.0 if mouse.hp < 85 else 28.0, cheese_max_detour)
         for p, bag in self.world.bags.items():
             if p not in self.world.verified_safe_cells and fragile:
+                continue
+            if self.world.ignored_bags.get(p, -1) > cur_turn:
+                continue
+            if self.world.ignored_bags_by_mouse.get((mouse.id, p), -1) > cur_turn:
                 continue
             bval = 0.0
             if need_boots and bag.boots > 0:
@@ -2289,6 +2296,8 @@ class BotStrategy:
                 bval += 44.0
             if need_cheese and bag.cheese > 0:
                 bval += 38.0
+            if need_cap and bag.cap > 0:
+                bval += 24.0
             is_mystery_bag = (
                 bag.coins == 0
                 and bag.cheese == 0
@@ -2297,10 +2306,11 @@ class BotStrategy:
                 and bag.boots == 0
                 and bag.cap == 0
             )
-            if is_mystery_bag:
-                bval += 36.0
+            if is_mystery_bag and self.world.checked_mystery_bags.get(p, -1) <= cur_turn:
+                if need_boots or need_armor or need_cheese:
+                    bval += 36.0
             if bval > 0.0:
-                _eval_cand(p, bval)
+                _eval_cand(p, bval, bag_max_detour)
 
         if best_c is None:
             return None
@@ -2387,12 +2397,12 @@ class BotStrategy:
         if not live_focus_plans or not remaining_mice:
             return {}
 
-        # Choose nearest non-doomed target within ring pincer radius (1..16 cells) with immunityTurns <= 1
+        # Choose nearest non-doomed target within ring pincer radius (1..16 cells) with immunityTurns <= 2
         target_plan: Optional[FocusTargetPlan] = None
         best_sc = -1e9
         for p in live_focus_plans:
             e = p.enemy
-            if e.immunityTurns > 1 or self.world.is_forbidden_labyrinth(e.pos):
+            if e.immunityTurns > 2 or self.world.is_forbidden_labyrinth(e.pos):
                 continue
             close_ready = sum(
                 1

@@ -104,10 +104,9 @@ class WorldMemory:
     coins: dict[Coord, int] = field(default_factory=dict)
     cheese: dict[Coord, int] = field(default_factory=dict)
     bags: dict[Coord, LootBag] = field(default_factory=dict)
-    armors: set[Coord] = field(default_factory=set)
-    belts: set[Coord] = field(default_factory=set)
-    boots: set[Coord] = field(default_factory=set)
-    caps: set[Coord] = field(default_factory=set)
+    ignored_bags: dict[Coord, int] = field(default_factory=dict)
+    ignored_bags_by_mouse: dict[tuple[str, Coord], int] = field(default_factory=dict)
+    checked_mystery_bags: dict[Coord, int] = field(default_factory=dict)
 
     # Permanent hatch & teleport memory + directed helpful teleport shortcuts
     known_traps: set[Coord] = field(default_factory=set)
@@ -206,10 +205,9 @@ class WorldMemory:
         self.coins.clear()
         self.cheese.clear()
         self.bags.clear()
-        self.armors.clear()
-        self.belts.clear()
-        self.boots.clear()
-        self.caps.clear()
+        self.ignored_bags.clear()
+        self.ignored_bags_by_mouse.clear()
+        self.checked_mystery_bags.clear()
         self.known_traps.clear()
         self.known_teleports.clear()
         self.teleport_links.clear()
@@ -488,10 +486,10 @@ class WorldMemory:
             if m.pos not in trap_hit_cells_this_turn and m.pos not in self.known_traps and m.pos not in self.known_teleports:
                 self._mark_verified_safe(m.pos)
 
-        # Pre-ban freshly spawned enemy pockets (walked[0..2] when immunityTurns == 4) and learn safe enemy trails.
+        # Pre-ban freshly spawned enemy pockets (walked[0..2] when immunityTurns >= 4) and learn safe enemy trails.
         protected_own_cells = self.spawn_cells | self.current_wave_spawn_cells | {m.pos for m in state.mice}
         for e in state.enemy:
-            if e.immunityTurns == 4:
+            if e.immunityTurns >= 4:
                 ban_pts = [to_coord(wp) for wp in e.walked[:3]] if e.walked else [e.pos]
                 for bpos in ban_pts:
                     if bpos not in protected_own_cells:
@@ -739,10 +737,6 @@ class WorldMemory:
         self.coins.pop(pos, None)
         self.cheese.pop(pos, None)
         self.bags.pop(pos, None)
-        self.armors.discard(pos)
-        self.belts.discard(pos)
-        self.boots.discard(pos)
-        self.caps.discard(pos)
 
     def _update_geometry_and_frontiers_incremental(
         self,
@@ -1124,38 +1118,52 @@ class WorldMemory:
         for pos in vis:
             self._purge_loot_at(pos)
 
+        turn = state.turnNo
         blocked_static = self.blocked_spawn_cells
         for entry in state.coins:
             if len(entry) >= 2:
                 pos = (int(entry[0]), int(entry[1]))
                 if pos not in blocked_static:
-                    amt = int(entry[2]) if len(entry) >= 3 else 1
-                    self.coins[pos] = amt
+                    self.coins[pos] = self.coins.get(pos, 0) + 1
         for entry in state.cheese:
             if len(entry) >= 2:
                 pos = (int(entry[0]), int(entry[1]))
                 if pos not in blocked_static:
-                    amt = int(entry[2]) if len(entry) >= 3 else 1
-                    self.cheese[pos] = amt
+                    self.cheese[pos] = self.cheese.get(pos, 0) + 1
+
+        cur_bag_positions: set[Coord] = set()
+        mice_by_pos: dict[Coord, list[str]] = {}
+        for m in state.mice:
+            mice_by_pos.setdefault(m.pos, []).append(m.id)
+
         for bag in state.bags:
             if bag.pos not in blocked_static:
                 self.bags[bag.pos] = bag
-        for p in state.armors:
-            c = to_coord(p)
-            if c not in blocked_static:
-                self.armors.add(c)
-        for p in state.belts:
-            c = to_coord(p)
-            if c not in blocked_static:
-                self.belts.add(c)
-        for p in state.boots:
-            c = to_coord(p)
-            if c not in blocked_static:
-                self.boots.add(c)
-        for p in state.caps:
-            c = to_coord(p)
-            if c not in blocked_static:
-                self.caps.add(c)
+                cur_bag_positions.add(bag.pos)
+                standing_mice = mice_by_pos.get(bag.pos)
+                if standing_mice:
+                    for mid in standing_mice:
+                        self.ignored_bags_by_mouse[(mid, bag.pos)] = turn + 20
+                    self.checked_mystery_bags[bag.pos] = turn + 20
+                    if bag.boots == 0 and bag.armor == 0 and bag.cheese == 0 and bag.cap == 0:
+                        self.ignored_bags[bag.pos] = turn + 20
+
+        # Prune expired bag ignores or bags that disappeared from currently visible cells
+        for pos in [
+            p for p, exp in self.ignored_bags.items()
+            if exp <= turn or (p in vis and p not in cur_bag_positions)
+        ]:
+            del self.ignored_bags[pos]
+        for pos in [
+            p for p, exp in self.checked_mystery_bags.items()
+            if exp <= turn or (p in vis and p not in cur_bag_positions)
+        ]:
+            del self.checked_mystery_bags[pos]
+        for key in [
+            k for k, exp in self.ignored_bags_by_mouse.items()
+            if exp <= turn or (k[1] in vis and k[1] not in cur_bag_positions)
+        ]:
+            del self.ignored_bags_by_mouse[key]
 
     def _advance_ball_pos(self, pos: Coord, facing: str, steps: int) -> tuple[Coord, str]:
         cur = pos
@@ -1206,10 +1214,6 @@ class WorldMemory:
             elif dt > 0:
                 for tb in self.tracked_balls:
                     tb.pos, tb.facing = self._advance_ball_pos(tb.pos, tb.facing, tb.speed * dt)
-                    if not tb.speed_known:
-                        a_pos = tb.alt_pos if tb.alt_pos is not None else tb.pos
-                        a_fac = tb.alt_facing if tb.alt_facing is not None else tb.facing
-                        tb.alt_pos, tb.alt_facing = self._advance_ball_pos(a_pos, a_fac, 4 * dt)
         else:
             dt = 0
 
@@ -1244,8 +1248,7 @@ class WorldMemory:
                                 est_speed = proj
                                 speed_known = True
                         else:
-                            # Test likely server speed=6 vs speed=4 (and prior speed) when bouncing in corridor
-                            for cand_sp in (6, 4, pspeed):
+                            for cand_sp in (6, pspeed, 4):
                                 adv_p, adv_f = self._advance_ball_pos(ppos, pfac, cand_sp)
                                 if adv_p == vb.pos and adv_f == vb.facing:
                                     est_speed = cand_sp
@@ -1257,44 +1260,28 @@ class WorldMemory:
                     pos=vb.pos,
                     facing=vb.facing,
                     last_seen_turn=cur_turn,
-                    active=True if vb.active is None else vb.active,
+                    active=True,
                     speed=est_speed,
                     speed_known=speed_known,
-                    alt_pos=None if speed_known else vb.pos,
-                    alt_facing=None if speed_known else vb.facing,
+                    alt_pos=None,
+                    alt_facing=None,
                 )
             )
 
         self.tracked_balls = updated_balls
         self.last_ball_update_turn = cur_turn
 
-        # Mark corridor ahead to nearest wall (+ >= 2-3 bounce cells) as lethal for current & next turn.
+        # Mark corridor ahead to nearest wall (+ bounce) at speed=6 as lethal for current & next turn.
         for tb in self.tracked_balls:
             is_visible_now = tb.last_seen_turn == cur_turn
-            # Cover two turns along known corridor or up to wall + bounce
             steps_min = max(12, tb.speed * 2) if is_visible_now else max(6, tb.speed)
             self._simulate_ball_corridor_and_bounce(
                 tb.pos,
                 tb.facing,
                 min_steps=steps_min,
                 allow_unknown_bounce=is_visible_now,
-                min_bounce_cells=3,
+                min_bounce_cells=max(3, tb.speed // 2),
             )
-            if (
-                not tb.speed_known
-                and not is_visible_now
-                and tb.alt_pos is not None
-                and tb.alt_facing is not None
-                and (cur_turn - tb.last_seen_turn) <= 3
-                and (tb.alt_pos != tb.pos or tb.alt_facing != tb.facing)
-            ):
-                self._simulate_ball_corridor_and_bounce(
-                    tb.alt_pos,
-                    tb.alt_facing,
-                    min_steps=5,
-                    allow_unknown_bounce=False,
-                    min_bounce_cells=2,
-                )
 
     def _simulate_ball_corridor_and_bounce(
         self,
