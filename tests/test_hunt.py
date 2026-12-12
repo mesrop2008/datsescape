@@ -264,6 +264,96 @@ class HuntTests(unittest.TestCase):
             m["hp"] = 20
         self.assertFalse(any(a.target for a in self.actions(mice, [enemy()])))
 
+    def test_team_damage_lead_matters_more_than_last_hit(self):
+        target = enemy(hp=20, teamId="red", facing="left")
+        rival = mouse("guard", 55, 57, "up", teamId="green", dashCooldown=0)
+        mice = [mouse(0, 50, 50), mouse(1, 55, 45, "down")]
+        # Either mouse kills alone but 20 or 30 does not beat a rival 30.
+        cmd = self.actions(mice, [target, rival])
+        self.assertEqual(sum(a.target == "e" for a in cmd), 2)
+        rival["teamId"] = "red"
+        self.assertEqual(sum(a.target == "e" for a in self.actions(mice, [target, rival])), 1)
+
+    def test_contested_opener_needs_a_damage_lead_and_ready_rival(self):
+        target = enemy(hp=80, teamId="red")
+        rival = mouse("other", 55, 61, "up", teamId="green", dashCooldown=0)
+        hunter = mouse(0, 50, 50)
+        self.assertEqual(self.actions([hunter], [target, rival])[0].target, "e")
+        rival["dashCooldown"] = 1
+        self.assertIsNone(self.actions([hunter], [target, rival])[0].target)
+
+    def test_allied_origin_must_be_vacated_during_dash_phase(self):
+        first = mouse(0, 50, 50)
+        second = mouse(1, 54, 50, "down")
+        enemies = [enemy(hp=50), mouse("other", 54, 55, "down", hp=50,
+                                       seenBy=["1"], dashCooldown=2)]
+        hits = self.actions([first, second], enemies)
+        self.assertEqual({a.target for a in hits}, {"e", "other"})
+        second["dashCooldown"] = 1
+        self.assertFalse(any(a.target for a in self.actions([first, second], enemies)))
+
+    def test_no_idle_tail_recall_before_kill_or_round_end(self):
+        bot = HuntStrategy()
+        solo = [mouse(0, 50, 50)]
+        for t in range(1, 12):
+            self.assertFalse(bot.decide(arena(solo, turn=t)).recall)
+        self.assertFalse(bot.decide(arena(solo, turn=12), turns_remaining_hint=20).recall)
+        shot = bot.decide(arena(solo, [enemy(hp=20)], turn=13))
+        self.assertEqual(shot.mice[0].target, "e")
+        for t in range(14, 26):
+            cmd = bot.decide(arena(solo, turn=t))
+        self.assertTrue(cmd.recall)
+
+    def test_rally_around_wall_uses_corridor_distance(self):
+        # The two sides are four cells apart but 32 steps by corridor.
+        cells = [(x, y) for x in (45, 49) for y in range(40, 55)]
+        cells += [(x, 54) for x in range(46, 49)]
+        walls = [(x, y) for x in (44, 46, 48, 50) for y in range(39, 54)]
+        walls += [(45, 39), (49, 39)]
+        mice = [mouse(0, 45, 40, hp=80), mouse(1, 49, 40, hp=50), mouse(2, 49, 41, hp=50)]
+        cmd = HuntStrategy().decide(arena(mice, cells=cells, walls=walls))
+        self.assertTrue(all(a.path and a.path[-1][1] >= 46 for a in cmd.mice))
+
+    def test_console_tracks_dashes_without_claiming_unconfirmed_kills(self):
+        from unittest.mock import Mock, patch
+        from src.config import Settings
+        from src.runner import BotRunner
+        from src.models import CommandPlayer
+        with patch("src.runner.JsonlRoundLogger"):
+            runner = BotRunner(Settings(token="test", base_url="http://localhost"), client=Mock())
+        mice = [mouse(0, 50, 50), mouse(1, 55, 45, "down")]
+        state = arena(mice, [enemy(hp=50)])
+        runner._track_combat(state, HuntStrategy().decide(state))
+        runner._tracked_round_id = "hunt"
+        runner._last_turn_key = ("hunt", 1)
+        moves = [dict(mouseId=str(i), action="dash", completed=True) for i in range(2)]
+        runner._track_combat(arena(mice, turn=2, moves=moves), CommandPlayer(roundId="hunt", turnNo=2))
+        self.assertEqual((runner._dash_count, runner._vanished_targets), (2, 1))
+        self.assertEqual(runner._est_evac_points, 0)
+
+    def test_blind_door_gets_a_single_scout(self):
+        room = [(x, y) for x in range(49, 52) for y in range(49, 52)]
+        mice = [mouse(i, x, y, "up") for i, (x, y) in enumerate(room[2:])]
+        actions = self.actions(mice, [], cells=room, walls=[(48, 50), (52, 50), (50, 48)])
+        self.assertEqual([a.path for a in actions if a.path], [[[50, 52]]])
+        self.assertTrue(all(a.path or a.facing == "down" for a in actions))
+
+    def test_lag_compensation_bounded_and_excludes_limiter(self):
+        from src.runner import _next_poll_delay
+        self.assertAlmostEqual(_next_poll_delay(1, 900, 0), .725)
+        self.assertAlmostEqual(_next_poll_delay(1, 900, 800), .975)
+
+    def test_rival_damage_is_not_pooled_across_teams(self):
+        target = enemy(hp=20, teamId="red")
+        rivals = [mouse("a", 55, 55, "up", teamId="blue"),
+                  mouse("b", 55, 45, "down", teamId="green"),
+                  mouse("c", 56, 55, "up", teamId="blue")]
+        state = arena([mouse(0, 50, 50)], [target] + rivals)
+        bot = HuntStrategy()
+        bot.world.update(state)
+        board = HuntMap(bot.world, state, time.monotonic() + 1)
+        self.assertEqual(board.rival_attacks(state.enemy[0]), {"blue": {"up"}, "green": {"down"}})
+
     def test_seven_vs_ten_budget(self):
         bot = HuntStrategy()
         mice = [mouse(i, 48+i, 50, FACINGS[i%4]) for i in range(7)]

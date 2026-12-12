@@ -254,8 +254,10 @@ class HuntMap(TurnMap):
                         continue
                     if (not lethal and rival_best and damage > rival_best
                             and damage + rival_best >= e.hp and not e.equipment.armor
-                            and e.dashCooldown and all(h.mouse.hp > 50 and not h.use_boost
-                                                      and not h.pre_cell_score for h in team)):
+                            and all(h.mouse.facing not in axes for h in team for axes in rivals.values())
+                            and e.dashCooldown and all(h.mouse.hp >= 80 and not h.use_boost
+                                                      and not h.mouse.immunityTurns
+                                                      and h.pre_cell_score <= 8 for h in team)):
                         # A smaller rival hit could finish the target with
                         # us in the lead. Never displace a self-sufficient kill.
                         choices.append((mask, stops, (0, 2), team))
@@ -290,6 +292,7 @@ class HuntMap(TurnMap):
                     # Preserve a second independent kill before spending an
                     # extra direction to cover a turn, tie or stolen kill.
                     quality = (value(e) + 60 * robust + 17 * credit + 40 * bool(e.dashCooldown)
+                               + 40 * (damage > rival_best)
                                - 8 * size - cost) if lethal else 1
                     choices.append((mask, stops, (int(lethal), quality), team))
             if choices:
@@ -297,7 +300,13 @@ class HuntMap(TurnMap):
 
         # Seven mice bound the mask space. Include stop cells so neighbouring
         # targets cannot silently steal the same landing from each other.
-        plans = {(0, frozenset()): ((0, 0), ())}
+        def feasible(plan):
+            (_, stops), (_, volley) = plan
+            leaving = {h.mouse.id for h in volley}
+            return all(p not in origins or origins[p] in leaving for p in stops)
+
+        empty = ((0, frozenset()), ((0, 0), ()))
+        plans = dict([empty])
         for choices in options:
             if time.monotonic() >= self.deadline - .010:
                 break
@@ -312,14 +321,13 @@ class HuntMap(TurnMap):
                     if key not in plans or rank > plans[key][0]:
                         plans[key] = rank, volley + team
             if len(plans) > 256:
-                plans = dict(sorted(plans.items(), key=lambda item: item[1][0], reverse=True)[:256])
-        def feasible(plan):
-            (_, stops), (_, volley) = plan
-            leaving = {h.mouse.id for h in volley}
-            return all(p not in origins or origins[p] in leaving for p in stops)
+                ranked = sorted(plans.items(), key=lambda item: item[1][0], reverse=True)
+                # Retain at least one plan that doesn't depend on a future
+                # dash freeing an ally's origin, even under the time limit.
+                fallback = next(filter(feasible, ranked))
+                plans = dict(ranked[:254] + [fallback, empty])
 
-        _, (_, chosen) = max(filter(feasible, plans.items()), key=lambda item: item[1][0],
-                             default=(None, (None, ())))
+        _, (_, chosen) = max(filter(feasible, plans.items()), key=lambda item: item[1][0])
         return {h.mouse.id: h for h in sorted(chosen, key=lambda h: h.damage)}
 
     def spawn_door(self) -> tuple[Coord, Coord] | None:
