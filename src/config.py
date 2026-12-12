@@ -65,7 +65,8 @@ class Settings:
             base_url = os.getenv("DATS_BASE_URL", TEST_URL).strip() or TEST_URL
 
         base_url = base_url.rstrip("/")
-        if use_http and base_url.startswith("https://"):
+        env_use_http = os.getenv("DATS_USE_HTTP", "").strip().lower() in ("1", "true", "yes", "on")
+        if (use_http or env_use_http) and base_url.startswith("https://"):
             base_url = "http://" + base_url[len("https://") :]
 
         max_rps = float(os.getenv("DATS_MAX_RPS", "2.8"))

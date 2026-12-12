@@ -85,6 +85,7 @@ class WorldMemory:
     explicit_center: Optional[Coord] = None
     map_size: Optional[tuple[int, int]] = None
     outer_ring_only_mode: bool = False
+    convoy_mode: bool = False
 
     # Incremental map, verified-safe, dead-end, and frontier sets
     walkable_cells: set[Coord] = field(default_factory=set)
@@ -99,17 +100,21 @@ class WorldMemory:
     raw_frontier_cells: set[Coord] = field(default_factory=set)
     active_frontiers: set[Coord] = field(default_factory=set)
     visited_counts: dict[Coord, int] = field(default_factory=dict)
+    visited_cells: set[Coord] = field(default_factory=set)
 
     # Persistent visible-world loot memory
     coins: dict[Coord, int] = field(default_factory=dict)
     cheese: dict[Coord, int] = field(default_factory=dict)
     bags: dict[Coord, LootBag] = field(default_factory=dict)
+    revealed_bags: dict[Coord, LootBag] = field(default_factory=dict)
+    piracy_bags: dict[Coord, tuple[LootBag, int]] = field(default_factory=dict)
     ignored_bags: dict[Coord, int] = field(default_factory=dict)
     ignored_bags_by_mouse: dict[tuple[str, Coord], int] = field(default_factory=dict)
     checked_mystery_bags: dict[Coord, int] = field(default_factory=dict)
 
     # Permanent hatch & teleport memory + directed helpful teleport shortcuts
     known_traps: set[Coord] = field(default_factory=set)
+    known_trap_turns: dict[Coord, int] = field(default_factory=dict)
     known_teleports: set[Coord] = field(default_factory=set)
     teleport_links: dict[Coord, Coord] = field(default_factory=dict)  # entry -> exit when advantageous
     teleport_all_links: dict[Coord, Coord] = field(default_factory=dict)  # all entry -> exit pairs
@@ -141,6 +146,7 @@ class WorldMemory:
     # Enemy tracking (AFK / stationary detection)
     enemy_last_pos: dict[str, Coord] = field(default_factory=dict)
     enemy_afk_turns: dict[str, int] = field(default_factory=dict)
+    max_seen_immunity: int = 0
 
     # Current turn snapshots
     visible_now: set[Coord] = field(default_factory=set)
@@ -202,13 +208,17 @@ class WorldMemory:
         self.raw_frontier_cells.clear()
         self.active_frontiers.clear()
         self.visited_counts.clear()
+        self.visited_cells.clear()
         self.coins.clear()
         self.cheese.clear()
         self.bags.clear()
+        self.revealed_bags.clear()
+        self.piracy_bags.clear()
         self.ignored_bags.clear()
         self.ignored_bags_by_mouse.clear()
         self.checked_mystery_bags.clear()
         self.known_traps.clear()
+        self.known_trap_turns.clear()
         self.known_teleports.clear()
         self.teleport_links.clear()
         self.teleport_all_links.clear()
@@ -236,6 +246,7 @@ class WorldMemory:
         self.temp_blocked_cells.clear()
         self.enemy_last_pos.clear()
         self.enemy_afk_turns.clear()
+        self.max_seen_immunity = 0
         self.visible_now.clear()
         self.ball_danger_cells.clear()
         self.ball_danger_edges.clear()
@@ -329,6 +340,7 @@ class WorldMemory:
             if planned and mv.steps > 0:
                 for step_cell in planned[: mv.steps]:
                     self.visited_counts[step_cell] = self.visited_counts.get(step_cell, 0) + 1
+                    self.visited_cells.add(step_cell)
 
             # Update verified_safe_cells from traversed steps.
             if planned:
@@ -423,6 +435,7 @@ class WorldMemory:
         cur_ids = {m.id for m in state.mice}
         new_ids = cur_ids - self.prev_mouse_ids
         big_non_teleport_jump = False
+        silent_teleported: list[tuple[Mouse, Coord]] = []
         if not self.wave_saw_zero_mice and self.prev_mouse_pos:
             shared = [m for m in state.mice if m.id in self.prev_mouse_pos]
             if shared:
@@ -433,8 +446,16 @@ class WorldMemory:
                         max_expected = max(m.speed, self.prev_mouse_speed.get(m.id, m.speed)) + 6
                         if manhattan(m.pos, prev_p) > max_expected:
                             jumped += 1
+                            silent_teleported.append((m, prev_p))
                 if jumped == len(shared):
                     big_non_teleport_jump = True
+                elif silent_teleported and not (len(cur_ids) > len(self.prev_mouse_ids) or len(new_ids) >= 2):
+                    # Individual silent teleport jump without mv.reason == "teleport" -> record trigger entry turn.
+                    for m_tp, prev_p in silent_teleported:
+                        planned_m = self.last_command_paths.get(m_tp.id, []) if paths_match_prev_turn else []
+                        entry_c = planned_m[0] if planned_m else prev_p
+                        trap_hit_cells_this_turn.add(entry_c)
+                        self._record_teleport_outcome(entry_c, m_tp.pos, turn)
 
         is_new_wave = (
             self.wave_saw_zero_mice
@@ -486,10 +507,19 @@ class WorldMemory:
             if m.pos not in trap_hit_cells_this_turn and m.pos not in self.known_traps and m.pos not in self.known_teleports:
                 self._mark_verified_safe(m.pos)
 
-        # Pre-ban freshly spawned enemy pockets (walked[0..2] when immunityTurns >= 4) and learn safe enemy trails.
+        # Update dynamic spawn immunity ceiling observed so far (e.g. 4 in old rules, 8 in patch)
+        for m in state.mice:
+            if m.immunityTurns > self.max_seen_immunity:
+                self.max_seen_immunity = m.immunityTurns
+        for e in state.enemy:
+            if e.immunityTurns > self.max_seen_immunity:
+                self.max_seen_immunity = e.immunityTurns
+        enemy_spawn_imm_thresh = max(4, self.max_seen_immunity - 1)
+
+        # Pre-ban freshly spawned enemy pockets (walked[0..2] when immunityTurns >= dynamic spawn threshold) and learn safe enemy trails.
         protected_own_cells = self.spawn_cells | self.current_wave_spawn_cells | {m.pos for m in state.mice}
         for e in state.enemy:
-            if e.immunityTurns >= 4:
+            if e.immunityTurns >= enemy_spawn_imm_thresh:
                 ban_pts = [to_coord(wp) for wp in e.walked[:3]] if e.walked else [e.pos]
                 for bpos in ban_pts:
                     if bpos not in protected_own_cells:
@@ -535,6 +565,7 @@ class WorldMemory:
         for m in state.mice:
             pos = m.pos
             self.visited_counts[pos] = self.visited_counts.get(pos, 0) + 1
+            self.visited_cells.add(pos)
             hist = self.recent_positions.setdefault(m.id, deque(maxlen=12))
             hist.append(pos)
             if m.immunityTurns > 0:
@@ -690,6 +721,7 @@ class WorldMemory:
             self.teleport_links.pop(entry, None)
             self._record_known_trap(entry, "teleport", turn)
             return
+        self.known_trap_turns[entry] = turn
         center = self.estimated_center
         if (
             exit_pos is not None
@@ -716,13 +748,16 @@ class WorldMemory:
                 self.hidden_traps.pop(entry, None)
             else:
                 self.teleport_links.pop(entry, None)
-                self._record_known_trap(entry, "teleport", turn)
+                if entry not in self.known_teleports or entry not in self.hidden_traps:
+                    orig_turn = self.known_trap_turns.get(entry, turn)
+                    self._record_known_trap(entry, "teleport", orig_turn)
 
     def _record_known_trap(self, pos: Coord, trap_type: str, turn: int) -> None:
         if trap_type == "teleport":
             self.known_teleports.add(pos)
         else:
             self.known_traps.add(pos)
+        self.known_trap_turns[pos] = turn
         self.verified_safe_cells.discard(pos)
         self.hidden_traps[pos] = HiddenTrapRecord(
             pos=pos,
@@ -732,6 +767,42 @@ class WorldMemory:
         )
         self.raw_frontier_cells.discard(pos)
         self.active_frontiers.discard(pos)
+
+    @property
+    def exit_point(self) -> Coord:
+        if self.map_size is not None:
+            return (self.map_size[0] // 2, self.map_size[1] // 2)
+        if self.estimated_center is not None:
+            return self.estimated_center
+        return (411, 411)
+
+    def is_trap_on_cooldown(self, pos: Coord, turn_no: int) -> bool:
+        trig = self.known_trap_turns.get(pos)
+        if trig is None:
+            rec = self.hidden_traps.get(pos)
+            trig = rec.triggered_turn if rec is not None else None
+        if trig is None:
+            return False
+        return turn_no <= trig + 4
+
+    def is_trap_active(self, pos: Coord, turn_no: int) -> bool:
+        if pos in self.teleport_links:
+            return False
+        if pos not in self.known_traps and pos not in self.known_teleports and pos not in self.known_trap_turns:
+            return False
+        trig = self.known_trap_turns.get(pos)
+        if trig is None:
+            return True
+        return turn_no >= trig + 5
+
+    def active_trap_penalties(self, turn_no: int, penalty: float = 60.0) -> dict[Coord, float]:
+        out: dict[Coord, float] = {}
+        for pos in self.known_traps | self.known_teleports | set(self.known_trap_turns):
+            if pos in self.teleport_links:
+                continue
+            if self.is_trap_active(pos, turn_no):
+                out[pos] = penalty
+        return out
 
     def _purge_loot_at(self, pos: Coord) -> None:
         self.coins.pop(pos, None)
@@ -1138,15 +1209,48 @@ class WorldMemory:
 
         for bag in state.bags:
             if bag.pos not in blocked_static:
-                self.bags[bag.pos] = bag
                 cur_bag_positions.add(bag.pos)
                 standing_mice = mice_by_pos.get(bag.pos)
+                is_mystery = (
+                    bag.coins == 0
+                    and bag.cheese == 0
+                    and bag.armor == 0
+                    and bag.belt == 0
+                    and bag.boots == 0
+                    and bag.cap == 0
+                )
                 if standing_mice:
+                    if is_mystery:
+                        self.revealed_bags.pop(bag.pos, None)
+                        self.piracy_bags.pop(bag.pos, None)
+                    else:
+                        self.revealed_bags[bag.pos] = bag
+                        if bag.coins == 0 and bag.pos in self.piracy_bags:
+                            self.piracy_bags.pop(bag.pos, None)
+                    self.bags[bag.pos] = bag
                     for mid in standing_mice:
                         self.ignored_bags_by_mouse[(mid, bag.pos)] = turn + 20
                     self.checked_mystery_bags[bag.pos] = turn + 20
-                    if bag.boots == 0 and bag.armor == 0 and bag.cheese == 0 and bag.cap == 0:
+                    if bag.boots == 0 and bag.armor == 0 and bag.cheese == 0 and bag.cap == 0 and bag.belt == 0:
                         self.ignored_bags[bag.pos] = turn + 20
+                elif is_mystery and (bag.pos in self.revealed_bags or bag.pos in self.piracy_bags):
+                    # Preserve revealed/piracy contents until inspected on the cell.
+                    cached_bag = self.revealed_bags.get(bag.pos) or self.piracy_bags[bag.pos][0]
+                    self.revealed_bags[bag.pos] = cached_bag
+                    self.bags[bag.pos] = cached_bag
+                else:
+                    self.bags[bag.pos] = bag
+                    if not is_mystery:
+                        self.revealed_bags[bag.pos] = bag
+
+        # Purge revealed & piracy bags that disappeared from currently visible cells (picked clean) or expired
+        for pos in [p for p in self.revealed_bags if p in vis and p not in cur_bag_positions]:
+            del self.revealed_bags[pos]
+        for pos in [
+            p for p, (_, exp) in self.piracy_bags.items()
+            if exp <= turn or (p in vis and p not in cur_bag_positions)
+        ]:
+            del self.piracy_bags[pos]
 
         # Prune expired bag ignores or bags that disappeared from currently visible cells
         for pos in [
@@ -1248,7 +1352,7 @@ class WorldMemory:
                                 est_speed = proj
                                 speed_known = True
                         else:
-                            for cand_sp in (6, pspeed, 4):
+                            for cand_sp in ((6,) if pspeed == 6 else (6, pspeed)):
                                 adv_p, adv_f = self._advance_ball_pos(ppos, pfac, cand_sp)
                                 if adv_p == vb.pos and adv_f == vb.facing:
                                     est_speed = cand_sp
@@ -1490,7 +1594,7 @@ class WorldMemory:
                 r_est = ring_from_size
 
             self.outer_ring_radius = r_est
-            if r_est is not None and r_est >= 40.0:
+            if self.outer_ring_only_mode and not self.convoy_mode and r_est is not None and r_est >= 40.0:
                 self._ring_forbidden_sq = max(0.0, r_est - 18.0) ** 2
             else:
                 self._ring_forbidden_sq = 0.0
@@ -1504,7 +1608,12 @@ class WorldMemory:
 
     def is_forbidden_labyrinth(self, pos: Coord) -> bool:
         """Return True when `pos` lies inside dist(pos, center) < R_ring - 18."""
-        if self._ring_forbidden_sq <= 0.0 or self.estimated_center is None:
+        if (
+            not self.outer_ring_only_mode
+            or self.convoy_mode
+            or self._ring_forbidden_sq <= 0.0
+            or self.estimated_center is None
+        ):
             return False
         cx, cy = self.estimated_center
         dx = pos[0] - cx
@@ -1513,7 +1622,12 @@ class WorldMemory:
 
     def get_ring_walkable_cells(self) -> set[Coord]:
         """Incrementally cached subset of walkable_cells outside the forbidden labyrinth (< R_ring - 18)."""
-        if self._ring_forbidden_sq <= 0.0 or self.estimated_center is None:
+        if (
+            not self.outer_ring_only_mode
+            or self.convoy_mode
+            or self._ring_forbidden_sq <= 0.0
+            or self.estimated_center is None
+        ):
             return self.walkable_cells
         if (
             self._ring_walkable_sq == self._ring_forbidden_sq
@@ -1548,7 +1662,9 @@ class WorldMemory:
         return self._ring_walkable_cache
 
     def is_trap_dangerous(self, pos: Coord, next_turn: int = 0, has_cap: bool = False) -> bool:
-        """Return True if `pos` is a permanently known trap or harmful teleport."""
+        """Return True if `pos` is a currently dangerous trap/teleport (respecting 5-turn cooldown in convoy mode)."""
+        if self.convoy_mode and next_turn > 0 and self.is_trap_on_cooldown(pos, next_turn):
+            return False
         return (
             pos in self.known_traps
             or pos in self.known_teleports
@@ -1589,10 +1705,16 @@ class WorldMemory:
             if self.current_wave_spawn_cells:
                 blocked.update(self.current_wave_spawn_cells)
         if include_traps:
-            if self.known_traps:
-                blocked.update(self.known_traps)
-            if self.known_teleports:
-                blocked.update(self.known_teleports)
+            if self.convoy_mode:
+                # Only block traps on cooldown-free active turns if strict blocking requested; cooldown traps stay free!
+                for tpos in self.known_traps | self.known_teleports:
+                    if self.is_trap_active(tpos, next_turn):
+                        blocked.add(tpos)
+            else:
+                if self.known_traps:
+                    blocked.update(self.known_traps)
+                if self.known_teleports:
+                    blocked.update(self.known_teleports)
         if self.temp_blocked_cells:
             expired = [pos for pos, exp in self.temp_blocked_cells.items() if next_turn >= exp]
             for pos in expired:
@@ -1646,10 +1768,11 @@ class WorldMemory:
                     cb.update(self.border_cells)
                 if self.blocked_spawn_cells:
                     cb.update(self.blocked_spawn_cells)
-                if self.known_traps:
-                    cb.update(self.known_traps)
-                if self.known_teleports:
-                    cb.update(self.known_teleports)
+                if not self.convoy_mode:
+                    if self.known_traps:
+                        cb.update(self.known_traps)
+                    if self.known_teleports:
+                        cb.update(self.known_teleports)
                 if left_spawn:
                     if self.spawn_cells:
                         cb.update(self.spawn_cells)

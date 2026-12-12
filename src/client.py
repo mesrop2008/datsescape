@@ -79,14 +79,17 @@ class GameApiClient:
         # Enforce at most 3 requests per ~1.08s window (and optionally tighter via max_rps).
         window_sec = max(1.08, 3.0 / max(0.5, max_rps))
         self.limiter = SlidingWindowRateLimiter(max_requests=3, window_sec=window_sec)
+        self.last_limit_wait_ms: float = 0.0
         self._client = self._build_client()
 
     def _build_client(self) -> httpx.Client:
         return httpx.Client(
             base_url=self.base_url,
+            http2=False,
             headers={
                 "X-Auth-Token": self.token,
                 "Accept": "application/json",
+                "Connection": "keep-alive",
             },
             timeout=httpx.Timeout(
                 connect=3.5,
@@ -122,7 +125,8 @@ class GameApiClient:
         self.close()
 
     def _request(self, method: str, path: str, json_body: Optional[dict] = None) -> httpx.Response:
-        self.limiter.acquire()
+        waited_sec = self.limiter.acquire()
+        self.last_limit_wait_ms = waited_sec * 1000.0
         return self._client.request(method, path, json=json_body)
 
     def get_rounds(self) -> RoundsResponse:

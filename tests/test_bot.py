@@ -17,7 +17,7 @@ from src.config import Settings
 from src.models import CommandMouse, MousePocket, PlayerResponse
 from src.pathfinding import find_dash_path
 from src.runner import BotRunner
-from src.strategy import BotStrategy, plan_legal_dash
+from src.strategy import BotStrategy, DashCandidate, assign_surround_volley, plan_legal_dash
 from src.world import WorldMemory, dir_vec
 
 
@@ -911,7 +911,7 @@ class TestRefactoredBehaviorAndBenchmark(unittest.TestCase):
             self.assertNotIn(tuple(step), strategy.world.ball_danger_cells)
 
     def test_wolfpack_patrol_stays_on_outer_ring_and_picks_shared_direction(self) -> None:
-        strategy = BotStrategy(explicit_center=(411, 411))
+        strategy = BotStrategy(explicit_center=(411, 411), strategy_mode="wolfpack")
         cx, cy = 411, 411
         ring_r = 393.0
         ring_cells: set[tuple[int, int]] = set()
@@ -948,7 +948,7 @@ class TestRefactoredBehaviorAndBenchmark(unittest.TestCase):
                 self.assertFalse(strategy.world.is_forbidden_labyrinth((p[0], p[1])))
 
     def test_ring_mice_ignore_center_and_prefer_pack_cohesion(self) -> None:
-        strategy = BotStrategy(explicit_center=(411, 411))
+        strategy = BotStrategy(explicit_center=(411, 411), strategy_mode="wolfpack")
         cells = [[x, 804] for x in range(400, 440)] + [[x, 803] for x in range(400, 440)]
         s = PlayerResponse.model_validate(
             {
@@ -1306,7 +1306,7 @@ class TestStage1VerifiedSafeRespawnAndHazards(unittest.TestCase):
             self.assertGreaterEqual(len(mc.path), 1)
 
     def test_trap_teleport_shortcut_vs_block_and_ball_corridor(self) -> None:
-        strategy = BotStrategy(explicit_center=(411, 411))
+        strategy = BotStrategy(explicit_center=(411, 411), strategy_mode="wolfpack")
         cells = [[x, 50] for x in range(10, 35)] + [[x, 300] for x in range(295, 315)]
         walls = [[28, 50]]
 
@@ -1394,7 +1394,7 @@ class TestWolfpackStrategy(unittest.TestCase):
         return cells
 
     def test_wolfpack_focus_fire_finishes_wounded_and_sync_strikes(self) -> None:
-        strategy = BotStrategy(explicit_center=(411, 411))
+        strategy = BotStrategy(explicit_center=(411, 411), strategy_mode="wolfpack")
         # Wide ring corridor around [415..445, 799..806] (r ~ 392)
         cells = [[x, y] for x in range(415, 445) for y in range(799, 807)]
         mice = [
@@ -1455,7 +1455,7 @@ class TestWolfpackStrategy(unittest.TestCase):
         s_lethal_sync = PlayerResponse.model_validate(
             {"roundId": "r-wolf-ff2", "turnNo": 20, "size": [823, 823], "cells": cells, "mice": mice, "enemy": enemies}
         )
-        cmd_ls = BotStrategy(explicit_center=(411, 411)).decide(s_lethal_sync)
+        cmd_ls = BotStrategy(explicit_center=(411, 411), strategy_mode="wolfpack").decide(s_lethal_sync)
         dashes_sync = [c for c in cmd_ls.mice if c.target == "e_full"]
         self.assertEqual(len(dashes_sync), 2)
         stop_cells_full = [tuple(c.path[-2]) for c in dashes_sync if c.path and len(c.path) >= 2]
@@ -2044,7 +2044,7 @@ class TestWolfpackStrategy(unittest.TestCase):
 
     def test_backstab_setup_aligns_end_facing_and_invalid_log_fetch(self) -> None:
         cells = [[x, y] for x in range(410, 435) for y in range(801, 806)]
-        strategy = BotStrategy(explicit_center=(411, 411))
+        strategy = BotStrategy(explicit_center=(411, 411), strategy_mode="wolfpack")
         # m1 at [415, 804] facing left, dashCooldown=1; enemy e1 at [422, 803] facing right.
         # Backstab setup should position behind e1 and make LAST step move right so m1 ends facing "right"!
         s = PlayerResponse.model_validate(
@@ -2323,7 +2323,7 @@ class TestWolfpackStrategy(unittest.TestCase):
         walls = [[x, 800] for x in range(395, 466)] + [[x, 806] for x in range(395, 466)]
 
         for squad_size in (5, 10):
-            strat = BotStrategy(explicit_center=(411, 411))
+            strat = BotStrategy(explicit_center=(411, 411), strategy_mode="wolfpack")
             mice_payload = [
                 {
                     "id": f"c_{i:02d}",
@@ -2368,7 +2368,7 @@ class TestWolfpackStrategy(unittest.TestCase):
 
     def test_encircle_1turn_setup_and_next_turn_oneshot(self) -> None:
         cells = [[x, y] for x in range(410, 445) for y in range(800, 807)]
-        strat = BotStrategy(explicit_center=(411, 411))
+        strat = BotStrategy(explicit_center=(411, 411), strategy_mode="wolfpack")
         # Enemy at [431, 803] facing left, walking left -> pred_pos ~ [427, 803].
         # 4 mice start ~9-11 cells away (no immediate dash lethal), positioned so 1 turn puts them into
         # back ('left'), side_1 ('up'), side_2 ('down'), front ('right') around [427, 803] (or [426, 803]).
@@ -2733,7 +2733,7 @@ class TestWolfpackRefinements(unittest.TestCase):
         # 1) Distance > 14: patrolling wolf takes full speed steps (5) without short 1-3 step jitter
         cells = [[x, y] for x in range(395, 460) for y in range(801, 806)]
         walls = [[x, 800] for x in range(395, 460)] + [[x, 806] for x in range(395, 460)]
-        strat = BotStrategy(explicit_center=(411, 411))
+        strat = BotStrategy(explicit_center=(411, 411), strategy_mode="wolfpack")
         s_far = PlayerResponse.model_validate(
             {
                 "roundId": "r-full-spd",
@@ -2764,7 +2764,7 @@ class TestWolfpackRefinements(unittest.TestCase):
         self.assertEqual(strat.forced_march_until_turn, -1)
 
         # 3) Stall forced march: oscillate pack_center < 15 cells over 7 turns -> activates forced_march_until_turn
-        strat_stall = BotStrategy(explicit_center=(411, 411))
+        strat_stall = BotStrategy(explicit_center=(411, 411), strategy_mode="wolfpack")
         for t in range(1, 10):
             x_base = 420 if t % 2 == 0 else 422
             st = PlayerResponse.model_validate(
@@ -2883,7 +2883,7 @@ class TestPatchCompatibility(unittest.TestCase):
     def test_patch_loot_2elem_null_trapevents_and_bag_no_loop(self) -> None:
         # 1) 2-element coins/cheese, null trapEvents, missing boots/armors, and mystery bag pickup (<=3 detour)
         cells = [[x, y] for x in range(415, 435) for y in range(801, 806)]
-        strat = BotStrategy(explicit_center=(411, 411))
+        strat = BotStrategy(explicit_center=(411, 411), strategy_mode="wolfpack")
         s1 = PlayerResponse.model_validate(
             {
                 "roundId": "r-patch-bag",
@@ -3072,6 +3072,1214 @@ class TestPatchCompatibility(unittest.TestCase):
                 turns_remaining_hint=100,
             )
             self.assertFalse(bool(cmd_r3.recall))
+
+
+class TestLogDrivenHotfixes(unittest.TestCase):
+    def test_blind_spawn_exit_north_hidden_corridor_within_2_turns(self) -> None:
+        cells = [[x, y] for x in range(188, 191) for y in range(79, 82)]
+        walls = (
+            [[x, 78] for x in range(187, 192)]
+            + [[187, y] for y in range(79, 82)]
+            + [[191, y] for y in range(79, 82)]
+        )
+        mice_init = [
+            {"id": "m0", "position": [188, 80], "facing": "up", "speed": 5},
+            {"id": "m1", "position": [189, 80], "facing": "up", "speed": 5},
+            {"id": "m2", "position": [188, 81], "facing": "up", "speed": 5},
+            {"id": "m3", "position": [189, 81], "facing": "up", "speed": 5},
+            {"id": "m4", "position": [190, 81], "facing": "up", "speed": 5},
+        ]
+        # Scenario A: open downward corridor at y >= 82 -> all 5 mice exit in Turn 1
+        strat = BotStrategy()
+        cmd = strat.decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-blind-a",
+                    "turnNo": 13,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "walls": walls,
+                    "mice": mice_init,
+                }
+            )
+        )
+        self.assertEqual(len(cmd.mice), 5)
+        for cm in cmd.mice:
+            self.assertTrue(cm.path, f"{cm.id} failed to move out of blind spawn")
+            assert cm.path is not None
+            self.assertGreaterEqual(cm.path[-1][1], 82, f"{cm.id} stayed in room: {cm.path}")
+
+        # Scenario B: horizontal corridor at y=82..83 (wall along y=84) -> all 5 exit to y >= 82 within 2 turns
+        strat2 = BotStrategy()
+        cur_mice = [dict(mp) for mp in mice_init]
+        cells_open = set((x, y) for x, y in cells)
+        walls_open = set((x, y) for x, y in walls) | {(x, 84) for x in range(186, 200)}
+        corridor_outer = {(x, y) for x in range(188, 205) for y in (82, 83)}
+        for turn in (13, 14):
+            cur_cells = sorted([list(c) for c in cells_open])
+            cur_walls = sorted([list(w) for w in walls_open if abs(w[0] - 189) <= 10])
+            cmd2 = strat2.decide(
+                PlayerResponse.model_validate(
+                    {
+                        "roundId": "r-blind-b",
+                        "turnNo": turn,
+                        "size": [823, 823],
+                        "cells": cur_cells,
+                        "walls": cur_walls,
+                        "mice": cur_mice,
+                    }
+                )
+            )
+            by_id = {c.id: c for c in cmd2.mice}
+            mp_by_id = {mp["id"]: mp for mp in cur_mice}
+            occupied = {tuple(mp["position"]) for mp in cur_mice}
+            for cm in cmd2.mice:
+                mp = mp_by_id[cm.id]
+                p = cm.path or []
+                occupied.discard(tuple(mp["position"]))
+                pos = list(mp["position"])
+                for step in p:
+                    pt = (step[0], step[1])
+                    if pt in walls_open or pt in occupied:
+                        break
+                    pos = [pt[0], pt[1]]
+                mp["position"] = pos
+                mp["facing"] = "down"
+                occupied.add(tuple(pos))
+                cells_open.update(corridor_outer)
+        for mp in cur_mice:
+            self.assertGreaterEqual(mp["position"][1], 82, f"Mouse {mp['id']} failed 2-turn blind exit: {mp}")
+
+    def test_volley_20hp_single_attacker_and_phase4_start_pos_guard(self) -> None:
+        cells = [[x, y] for x in range(415, 435) for y in range(800, 807)]
+        strat = BotStrategy(explicit_center=(411, 411))
+        # 1) 20-HP unarmored target reachable by 3 ready mice -> strictly 1 attacker dashes
+        s20 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-20hp",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [
+                    {"id": "m1", "position": [421, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+                    {"id": "m2", "position": [424, 805], "facing": "up", "hp": 100, "dashCooldown": 0},
+                    {"id": "m3", "position": [428, 803], "facing": "left", "hp": 100, "dashCooldown": 0},
+                ],
+                "enemy": [
+                    {
+                        "id": "e20",
+                        "position": [424, 803],
+                        "facing": "right",
+                        "hp": 20,
+                        "dashCooldown": 1,
+                        "immunityTurns": 0,
+                        "seenBy": ["m1", "m2", "m3"],
+                    }
+                ],
+            }
+        )
+        cmd20 = strat.decide(s20)
+        dashes20 = [c for c in cmd20.mice if c.target == "e20"]
+        self.assertEqual(len(dashes20), 1)
+
+        # 2) Direct assign_surround_volley: stationary ally at stop_cell forbidden & non-lethal banned
+        st = PlayerResponse.model_validate(
+            {
+                "roundId": "r-vol",
+                "turnNo": 20,
+                "mice": [
+                    {"id": "m_atk", "position": [420, 803], "facing": "right", "hp": 100},
+                    {"id": "m_hold", "position": [423, 803], "facing": "up", "hp": 100, "dashCooldown": 2},
+                ],
+                "enemy": [
+                    {"id": "e1", "position": [424, 803], "facing": "right", "hp": 50, "seenBy": ["m_atk"]},
+                    {"id": "e2", "position": [426, 803], "facing": "right", "hp": 100, "seenBy": ["m_atk"]},
+                ],
+            }
+        )
+        m_atk, m_hold = st.mice[0], st.mice[1]
+        e50, e100 = st.enemy[0], st.enemy[1]
+        # stop_cell (423, 803) held by non-dashing m_hold -> must return []
+        dc_coll = DashCandidate(
+            mouse=m_atk, enemy=e50, path=[(421, 803), (422, 803), (423, 803), (424, 803)],
+            stop_cell=(423, 803), damage=50, use_boost=False, pre_cell_score=50.0, side_slot="back",
+        )
+        self.assertEqual(
+            assign_surround_volley(
+                e50, [dc_coll], set(), set(), [], ready_pos_to_id={m_atk.pos: m_atk.id, m_hold.pos: m_hold.id}
+            ),
+            [],
+        )
+        # Non-lethal 50 dmg into 100 HP -> must return []
+        dc_nonlethal = DashCandidate(
+            mouse=m_atk, enemy=e100, path=[(421, 803), (422, 803), (423, 803), (424, 803), (425, 803), (426, 803)],
+            stop_cell=(425, 803), damage=50, use_boost=False, pre_cell_score=50.0, side_slot="back",
+        )
+        self.assertEqual(assign_surround_volley(e100, [dc_nonlethal], set(), set(), []), [])
+
+    def test_minority_flee_futile_heal_and_curve_threat(self) -> None:
+        cells = [[x, y] for x in range(410, 445) for y in range(801, 806)]
+        # 1) Minority flee: <=2 mice vs >=3 enemies within 14 cells -> no 100-HP fight, marches away full speed
+        s_min = PlayerResponse.model_validate(
+            {
+                "roundId": "r-min",
+                "turnNo": 30,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [
+                    {"id": "m1", "position": [420, 803], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+                    {"id": "m2", "position": [421, 803], "facing": "down", "hp": 100, "speed": 5, "dashCooldown": 0},
+                ],
+                "enemy": [
+                    {"id": "e1", "position": [426, 803], "facing": "left", "hp": 100, "dashCooldown": 0, "seenBy": ["m1", "m2"]},
+                    {"id": "e2", "position": [428, 803], "facing": "left", "hp": 100, "dashCooldown": 0, "seenBy": ["m1", "m2"]},
+                    {"id": "e3", "position": [430, 803], "facing": "left", "hp": 100, "dashCooldown": 0, "seenBy": ["m1", "m2"]},
+                ],
+            }
+        )
+        cmd_min = BotStrategy(explicit_center=(411, 411)).decide(s_min)
+        for cm in cmd_min.mice:
+            self.assertIsNone(cm.target)
+            self.assertTrue(cm.path)
+            assert cm.path is not None
+            self.assertLessEqual(cm.path[-1][0], 418)
+
+        # 2) Minority flee still allows risk-free instant <=20 HP finish when no ready threats at stop_cell
+        s_min20 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-min20",
+                "turnNo": 30,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [{"id": "m1", "position": [416, 803], "facing": "right", "hp": 100, "dashCooldown": 0}],
+                "enemy": [
+                    {"id": "e20", "position": [419, 803], "facing": "right", "hp": 20, "dashCooldown": 2, "seenBy": ["m1"]},
+                    {"id": "e_far1", "position": [430, 803], "facing": "left", "hp": 100, "dashCooldown": 1},
+                    {"id": "e_far2", "position": [430, 804], "facing": "left", "hp": 100, "dashCooldown": 1},
+                ],
+            }
+        )
+        cmd_min20 = BotStrategy(explicit_center=(411, 411)).decide(s_min20)
+        self.assertEqual(cmd_min20.mice[0].target, "e20")
+
+        # 3) Curve threat (dot_fwd < 0) + hp=50, cheese=1 vs 120+ damage: skips futile heal and turns to save!
+        strat_h = BotStrategy(explicit_center=(411, 411))
+        s_futile = PlayerResponse.model_validate(
+            {
+                "roundId": "r-futile-heal",
+                "turnNo": 10,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [
+                    {"id": "m1", "position": [425, 803], "facing": "right", "hp": 50, "dashCooldown": 1, "pocket": {"cheese": 1}}
+                ],
+                "enemy": [
+                    {"id": "eb1", "position": [421, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+                    {"id": "eb2", "position": [426, 802], "facing": "up", "hp": 100, "dashCooldown": 0},
+                    {"id": "eb3", "position": [420, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+                ],
+            }
+        )
+        # eb2 is slightly ahead/above facing up (dot_fwd < 0) yet can dash around to [425, 804] -> [425, 803]!
+        s_futile_cells = [[x, y] for x in range(410, 445) for y in range(800, 806)]
+        s_futile.cells = s_futile_cells
+        strat_h.world.update(s_futile)
+        threats = strat_h._enemy_dash_threats_on_mouse(s_futile.mice[0], s_futile.enemy, set())
+        self.assertIn("eb2", {t.id for t in threats})
+
+        # Verify turning facing="left" survives 2x front (40 HP < 50) instead of futile heal=1 vs 100 backstab damage (100 >= 100)!
+        s_turn_win = PlayerResponse.model_validate(
+            {
+                "roundId": "r-turn-over-heal",
+                "turnNo": 10,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [
+                    {"id": "m1", "position": [425, 803], "facing": "right", "hp": 50, "dashCooldown": 1, "pocket": {"cheese": 1}}
+                ],
+                "enemy": [
+                    {"id": "e1", "position": [421, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+                    {"id": "e2", "position": [420, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+                ],
+            }
+        )
+        cmd_tw = BotStrategy(explicit_center=(411, 411)).decide(s_turn_win)
+        self.assertIsNone(cmd_tw.mice[0].heal)
+        self.assertEqual(cmd_tw.mice[0].facing, "left")
+
+    def test_anti_stall_18_cells_respawn_lock_and_dynamic_immunity(self) -> None:
+        cells = [[x, y] for x in range(410, 445) for y in range(801, 806)]
+        # 1) 16-cell oscillation (< 18 threshold, <= 5 steps/turn so no fake respawn jump) triggers forced_march_until_turn
+        strat_s = BotStrategy(explicit_center=(411, 411), strategy_mode="wolfpack")
+        xs_osc = [415, 420, 425, 430, 427, 422, 417, 422, 427, 431]
+        for t in range(1, 10):
+            x = xs_osc[t]
+            strat_s.decide(
+                PlayerResponse.model_validate(
+                    {
+                        "roundId": "r-s18",
+                        "turnNo": t,
+                        "size": [823, 823],
+                        "cells": cells,
+                        "mice": [{"id": "m1", "position": [x, 803], "speed": 5, "hp": 100}],
+                    }
+                )
+            )
+        self.assertGreaterEqual(strat_s.forced_march_until_turn, 8)
+
+        # 2) First 6 turns after respawn locks pack_dir and ignores distant backward enemy > 10 cells in -pack_dir
+        strat_w = BotStrategy(explicit_center=(411, 411), strategy_mode="wolfpack")
+        wide_cells = [[x, y] for x in range(405, 445) for y in range(801, 806)]
+        # Turn 20: wave starts moving +1 (decreasing x on bottom ring) toward e_front at 416
+        strat_w.decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-antisplit",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": wide_cells,
+                    "mice": [
+                        {"id": "m1", "position": [425, 803], "facing": "left", "hp": 100},
+                        {"id": "m2", "position": [426, 803], "facing": "left", "hp": 100},
+                    ],
+                    "enemy": [{"id": "e_front", "position": [416, 803], "facing": "left", "hp": 50, "dashCooldown": 0}],
+                }
+            )
+        )
+        self.assertEqual(strat_w.pack_dir, 1)
+        # Turn 21 (age=1 < 6): e_back appears >10 cells behind in -pack_dir (439, 803) -> must NOT flip or chase e_back
+        st_w2 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-antisplit",
+                "turnNo": 21,
+                "size": [823, 823],
+                "cells": wide_cells,
+                "mice": [
+                    {"id": "m1", "position": [424, 803], "facing": "left", "hp": 100},
+                    {"id": "m2", "position": [425, 803], "facing": "left", "hp": 100},
+                ],
+                "enemy": [{"id": "e_back", "position": [439, 803], "facing": "right", "hp": 100, "dashCooldown": 0}],
+            }
+        )
+        cmd_w = strat_w.decide(st_w2)
+        self.assertEqual(strat_w.pack_dir, 1)
+        self.assertNotEqual(strat_w.primary_target_id, "e_back")
+        for c in cmd_w.mice:
+            self.assertLessEqual(c.path[-1][0], 425)
+
+        # 3) Dynamic immunity: after seeing immunityTurns==8, enemy walking with immunityTurns==4 does NOT ban ring cells
+        strat_dyn = BotStrategy(explicit_center=(411, 411))
+        strat_dyn.decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-dyn",
+                    "turnNo": 1,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "mice": [{"id": "m1", "position": [415, 803], "immunityTurns": 8}],
+                    "enemy": [{"id": "e4", "position": [430, 803], "immunityTurns": 4, "walked": [[427, 803], [428, 803], [429, 803], [430, 803]]}],
+                }
+            )
+        )
+        self.assertNotIn((427, 803), strat_dyn.world.blocked_spawn_cells)
+        self.assertNotIn((428, 803), strat_dyn.world.blocked_spawn_cells)
+
+    def test_runner_timing_breakdown_and_zero_mice_turn(self) -> None:
+        import httpx, json, os, tempfile
+        from unittest.mock import patch
+
+        calls: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            def handler(request: httpx.Request) -> httpx.Response:
+                calls.append(f"{request.method} {request.url.path}")
+                if request.url.path == "/api/arena":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "roundId": "r-timing",
+                            "turnNo": 49,
+                            "nextTurnIn": 1.4,
+                            "cells": [[10, 10], [11, 10]],
+                            "mice": [],
+                            "moves": [{"mouseId": "m1", "action": "move", "reason": "invalid"}],
+                        },
+                    )
+                if request.url.path == "/api/rounds":
+                    return httpx.Response(200, json={"eventId": "e1", "now": "2026-12-12T10:00:00Z", "rounds": []})
+                if request.url.path == "/api/logs":
+                    return httpx.Response(200, json=[])
+                return httpx.Response(404)
+
+            settings = Settings(token="t", base_url="http://localhost", log_dir=Path(tmp))
+            client = GameApiClient("http://localhost", "t", transport=httpx.MockTransport(handler))
+            runner = BotRunner(settings, client=client)
+            runner.run_once()
+            log_file = Path(tmp) / "r-timing.jsonl"
+            records = [json.loads(line) for line in log_file.read_text(encoding="utf-8").strip().splitlines()]
+            row = next(r for r in records if "turnNo" in r)
+            self.assertIn("arenaMs", row)
+            self.assertIn("planMs", row)
+            self.assertIn("moveMs", row)
+            self.assertIn("limitMs", row)
+            self.assertIn("elapsedMs", row)
+            self.assertEqual(row["moveMs"], 0.0)
+            self.assertEqual(row["limitMs"], 0.0)
+            self.assertEqual(calls, ["GET /api/arena"])
+
+            # Settings DATS_USE_HTTP=true switches https:// -> http://
+            with patch.dict(os.environ, {"DATS_TOKEN": "tok", "DATS_USE_HTTP": "true"}, clear=False):
+                s_http = Settings.load(env_mode="test")
+                self.assertTrue(s_http.base_url.startswith("http://"))
+
+            # CommandMouse never serializes equip
+            self.assertNotIn("equip", CommandMouse(id="m1", equip=["boots"]).to_payload())
+
+    def test_blind_spawn_4x4_pocket_under_25_cells_and_ball_no_speed4_fallback(self) -> None:
+        # 4x4 blind spawn pocket (16 < 25 cells), walls top/left/right, y=82 hidden -> exits y >= 82
+        cells = [[x, y] for x in range(188, 192) for y in range(78, 82)]
+        walls = (
+            [[x, 77] for x in range(187, 193)]
+            + [[187, y] for y in range(78, 82)]
+            + [[192, y] for y in range(78, 82)]
+        )
+        cmd = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-blind-16",
+                    "turnNo": 1,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "walls": walls,
+                    "mice": [
+                        {"id": "m0", "position": [188, 81], "facing": "up", "speed": 5},
+                        {"id": "m1", "position": [189, 80], "facing": "up", "speed": 5},
+                    ],
+                }
+            )
+        )
+        for cm in cmd.mice:
+            self.assertTrue(cm.path)
+            assert cm.path is not None
+            self.assertGreaterEqual(cm.path[-1][1], 82)
+
+        # Ball speed stays 6 (no 4 fallback) even after rebound tracking
+        from src.world import WorldMemory
+        wm = WorldMemory()
+        wm.update(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-b6",
+                    "turnNo": 1,
+                    "cells": [[x, 10] for x in range(10, 30)],
+                    "walls": [[10, 10]],
+                    "traps": [{"type": "ball", "position": [15, 10], "facing": "left", "active": False}],
+                    "mice": [{"id": "m1", "position": [25, 11]}],
+                }
+            )
+        )
+        self.assertEqual(wm.tracked_balls[0].speed, 6)
+        self.assertTrue(wm.tracked_balls[0].active)
+
+
+class TestArmoredConvoyStrategy(unittest.TestCase):
+    def test_convoy_astar_fog_weights_sapper_vs_courier(self) -> None:
+        # Verify role weights match specification: SAPPER 1.25 vs COURIER 3.5
+        s_weights = BotStrategy()
+        self.assertEqual(s_weights._convoy_role_weights("SAPPER"), (1.25, 0.05, 1.0))
+        self.assertEqual(s_weights._convoy_role_weights("COURIER"), (3.5, 0.0, 1.0))
+        self.assertEqual(s_weights._convoy_role_weights("ESCORT"), (2.2, 0.1, 1.0))
+
+        # Maze toward EXIT=(18, 50) (size=[37, 101]):
+        # Straight fog shortcut (10,50)->(11..17,50)->(18,50): 7 unknown + 1 known = 9.75 (SAPPER) vs 25.5 (COURIER)
+        # Safe upper corridor (10,49)->(10,48)->(11..18,48)->(18,49)->(18,50): 12 known steps = 12.0
+        base_room = [[x, y] for x in range(5, 11) for y in range(47, 53)]
+        detour = [[x, 48] for x in range(11, 19)] + [[18, 49], [18, 50]]
+        known_cells = base_room + detour
+        walls = (
+            [[x, 46] for x in range(4, 12)]
+            + [[x, 53] for x in range(4, 12)]
+            + [[4, y] for y in range(47, 53)]
+            + [[11, 47], [11, 51], [11, 52], [19, 48], [19, 49]]
+            + [[x, 47] for x in range(11, 20)]
+            + [[x, 49] for x in range(11, 18)]
+            + [[x, 51] for x in range(11, 18)]
+            + [[10, 51]]
+        )
+
+        # Turn 1: ally walk marks safe corridor; then SAPPER vs COURIER navigate turn 2
+        strat_sapper = BotStrategy()
+        strat_sapper.decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-fog-s",
+                    "turnNo": 1,
+                    "size": [37, 101],
+                    "cells": known_cells,
+                    "walls": walls,
+                    "mice": [{"id": "s1", "position": [10, 50], "facing": "right", "speed": 5, "hp": 100}],
+                }
+            )
+        )
+        # Put 2 couriers far away elsewhere so s1 is assigned SAPPER (0 coins, 100 HP)
+        cmd_s = strat_sapper.decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-fog-s",
+                    "turnNo": 2,
+                    "size": [37, 101],
+                    "cells": known_cells,
+                    "walls": walls,
+                    "mice": [
+                        {"id": "s1", "position": [10, 50], "facing": "right", "speed": 5, "hp": 100, "pocket": {"coins": 0}},
+                        {"id": "c1", "position": [5, 47], "facing": "right", "speed": 5, "hp": 100, "pocket": {"coins": 5}},
+                        {"id": "c2", "position": [6, 47], "facing": "right", "speed": 5, "hp": 100, "pocket": {"coins": 5}},
+                    ],
+                }
+            )
+        )
+        sap_cmd = next(c for c in cmd_s.mice if c.id == "s1")
+        self.assertTrue(sap_cmd.path)
+        assert sap_cmd.path is not None
+        # SAPPER (unknown=1.25) steps east into fog shortcut [11, 50]
+        self.assertEqual(sap_cmd.path[0], [11, 50])
+
+        strat_courier = BotStrategy()
+        cmd_c = strat_courier.decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-fog-c",
+                    "turnNo": 2,
+                    "size": [37, 101],
+                    "cells": known_cells,
+                    "walls": walls,
+                    "mice": [
+                        {"id": "c0", "position": [10, 50], "facing": "right", "speed": 5, "hp": 100, "pocket": {"coins": 5}},
+                    ],
+                }
+            )
+        )
+        cour_path = cmd_c.mice[0].path or []
+        self.assertTrue(cour_path)
+        # COURIER (unknown=3.5) avoids fog shortcut [11, 50] and climbs safe upper corridor [10, 49], [10, 48]
+        self.assertNotIn([11, 50], cour_path)
+        self.assertEqual(cour_path[0], [10, 49])
+
+    def test_convoy_trap_cooldown_pass_and_reactivation_bypass(self) -> None:
+        # EXIT=(22, 30) via size=[45, 61]
+        corridor = [[x, 30] for x in range(8, 25)] + [[12, 29], [13, 29], [14, 29], [16, 29], [17, 29], [18, 29]]
+        room = [[x, y] for x in range(8, 12) for y in range(28, 34)]
+        all_cells = corridor + room
+        strat = BotStrategy()
+
+        s0 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-tp-cd",
+                "turnNo": 10,
+                "size": [45, 61],
+                "cells": all_cells,
+                "mice": [
+                    {"id": "m1", "position": [10, 30], "speed": 5},
+                    {"id": "m2", "position": [16, 30], "speed": 5},
+                ],
+            }
+        )
+        strat.world.update(s0)
+        strat.world.record_sent_commands(
+            {"m1": [(11, 30), (12, 30), (13, 30)], "m2": [(17, 30), (18, 30)]},
+            turn_no=10,
+        )
+        s1 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-tp-cd",
+                "turnNo": 11,
+                "size": [45, 61],
+                "cells": all_cells,
+                "mice": [
+                    {"id": "m1", "position": [13, 30], "speed": 5, "hp": 50},
+                    {"id": "m2", "position": [17, 34], "speed": 5},
+                ],
+                "moves": [
+                    {"mouseId": "m1", "action": "move", "steps": 3, "completed": False, "reason": "trap", "position": [13, 30]},
+                    {"mouseId": "m2", "action": "move", "steps": 1, "completed": False, "reason": "teleport", "position": [17, 34]},
+                ],
+            }
+        )
+        strat.world.update(s1)
+        self.assertTrue(strat.world.is_trap_on_cooldown((13, 30), 13))
+        self.assertTrue(strat.world.is_trap_on_cooldown((17, 30), 15))
+        self.assertFalse(strat.world.is_trap_active((13, 30), 13))
+        self.assertTrue(strat.world.is_trap_active((13, 30), 16))
+        self.assertTrue(strat.world.is_trap_active((17, 30), 16))
+
+        # Turn 13 (<= 11 + 4): cooldown active -> COURIER steps directly through (13, 30)
+        s_cd = PlayerResponse.model_validate(
+            {
+                "roundId": "r-tp-cd",
+                "turnNo": 13,
+                "size": [45, 61],
+                "cells": all_cells,
+                "mice": [{"id": "c_cd", "position": [12, 30], "speed": 5, "pocket": {"coins": 5}}],
+            }
+        )
+        cmd_cd = strat.decide(s_cd)
+        self.assertIn([13, 30], cmd_cd.mice[0].path or [])
+
+        # Turn 16 (>= 11 + 5): trap reactivated (+60 penalty) -> COURIER detours via [12,29]->[13,29]->[14,29]
+        s_act = PlayerResponse.model_validate(
+            {
+                "roundId": "r-tp-cd",
+                "turnNo": 16,
+                "size": [45, 61],
+                "cells": all_cells,
+                "mice": [{"id": "c_act", "position": [12, 30], "speed": 5, "pocket": {"coins": 5}}],
+            }
+        )
+        cmd_act = strat.decide(s_act)
+        path_act = cmd_act.mice[0].path or []
+        self.assertTrue(path_act)
+        self.assertNotIn([13, 30], path_act)
+        self.assertIn([13, 29], path_act)
+
+    def test_convoy_courier_immediate_phase3_heal_and_cheese_priority(self) -> None:
+        cells = [[x, y] for x in range(405, 420) for y in range(795, 810)]
+        strat = BotStrategy()
+        # Urgent courier heal: coins >= 2, hp <= 50, cheese >= 1, zero enemies nearby -> heal: 1 immediately
+        cmd_heal = strat.decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-heal-convoy",
+                    "turnNo": 15,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "mice": [
+                        {
+                            "id": "c1",
+                            "position": [411, 804],
+                            "facing": "up",
+                            "hp": 50,
+                            "speed": 5,
+                            "pocket": {"coins": 2, "cheese": 1},
+                        }
+                    ],
+                }
+            )
+        )
+        self.assertEqual(cmd_heal.mice[0].heal, 1)
+
+        # Courier with 3 coins & 0 cheese prioritizes nearby cheese before continuing inward
+        cmd_cheese = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-cheese-convoy",
+                    "turnNo": 16,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "cheese": [[414, 804]],
+                    "mice": [
+                        {
+                            "id": "c2",
+                            "position": [411, 804],
+                            "facing": "right",
+                            "hp": 100,
+                            "speed": 5,
+                            "pocket": {"coins": 3, "cheese": 0},
+                        }
+                    ],
+                }
+            )
+        )
+        self.assertEqual((cmd_cheese.mice[0].path or [])[-1], [414, 804])
+
+    def test_convoy_revealed_bags_ball6_7mice_endgame_and_speed_benchmark(self) -> None:
+        import time
+
+        cells = [[x, y] for x in range(400, 435) for y in range(790, 810)]
+        strat = BotStrategy()
+
+        # 1) Lead courier stands on [418, 802], revealing boots=1, armor=1 -> cached in revealed_bags
+        strat.decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-convoy-mix",
+                    "turnNo": 10,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "bags": [{"position": [418, 802], "boots": 1, "armor": 1}],
+                    "mice": [
+                        {"id": "c1", "position": [418, 802], "speed": 7, "equipment": {"boots": 1, "armor": 1}, "pocket": {"coins": 5, "cheese": 1}},
+                        {"id": "c2", "position": [410, 802], "speed": 5, "pocket": {"coins": 5, "cheese": 1}},
+                        {"id": "s1", "position": [415, 795], "speed": 5, "hp": 100},
+                        {"id": "e1", "position": [419, 803], "speed": 5, "hp": 100},
+                    ],
+                }
+            )
+        )
+        self.assertIn((418, 802), strat.world.revealed_bags)
+
+        # 2) Lead moves away, bag appears masked as all-zeros from afar; ESCORT e1 picks cached gear + ball speed 6 avoided
+        cmd2 = strat.decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-convoy-mix",
+                    "turnNo": 11,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "bags": [{"position": [418, 802]}],
+                    "traps": [{"type": "ball", "position": [410, 797], "facing": "right", "active": False}],
+                    "mice": [
+                        {"id": "c1", "position": [415, 799], "speed": 7, "equipment": {"boots": 1, "armor": 1}, "pocket": {"coins": 5, "cheese": 1}},
+                        {"id": "c2", "position": [410, 801], "speed": 5, "pocket": {"coins": 5, "cheese": 1}},
+                        {"id": "s1", "position": [415, 792], "speed": 5, "hp": 100},
+                        {"id": "e1", "position": [418, 804], "speed": 5, "hp": 100},
+                    ],
+                }
+            )
+        )
+        e1_cmd = next(m for m in cmd2.mice if m.id == "e1")
+        self.assertTrue(e1_cmd.path)
+        assert e1_cmd.path is not None
+        self.assertEqual(e1_cmd.path[-1], [418, 802])
+        # Ball danger speed 6 segment [410..416, 797] must be respected
+        for step in (cmd2.mice[1].path or []):
+            self.assertFalse(410 <= step[0] <= 416 and step[1] == 797)
+
+        # 3) Endgame evacuation (turnNo=870) + L=0 follower evac within <=90 of EXIT=(411, 411)
+        near_center_cells = [[x, y] for x in range(405, 425) for y in range(425, 465)]
+        strat_eg = BotStrategy()
+        strat_eg.wave_evacuated_count = 1
+        cmd_eg = strat_eg.decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-eg",
+                    "turnNo": 870,
+                    "size": [823, 823],
+                    "cells": near_center_cells,
+                    "mice": [{"id": "f1", "position": [411, 460], "speed": 5, "pocket": {"coins": 1}}],
+                }
+            )
+        )
+        self.assertTrue(cmd_eg.mice[0].path)
+        assert cmd_eg.mice[0].path is not None
+        self.assertLess(cmd_eg.mice[0].path[-1][1], 460)
+
+        # 4) 150-turn 7-mouse 8-immunity Convoy performance benchmark (< 80 ms/turn)
+        bench_strat = BotStrategy()
+        corridor_cells: list[list[int]] = []
+        for y in range(405, 810, 5):
+            for x in range(405, 420):
+                corridor_cells.append([x, y])
+        for y in range(405, 810):
+            corridor_cells.append([411, y])
+            corridor_cells.append([412, y])
+
+        times_ms: list[float] = []
+        for turn in range(1, 151):
+            base_y = max(420, 800 - turn * 2)
+            mice_b = [
+                {
+                    "id": f"m{i}",
+                    "position": [411 + (i % 2), base_y + i],
+                    "facing": "up",
+                    "speed": 7 if i < 2 else 5,
+                    "hp": 100,
+                    "immunityTurns": 8 if turn <= 8 else 0,
+                    "pocket": {"coins": 4 if i < 3 else 0, "cheese": 1},
+                }
+                for i in range(7)
+            ]
+            enemies_b = [
+                {
+                    "id": f"e{j}",
+                    "position": [411 + (j % 2), max(415, base_y - 12 - j * 3)],
+                    "facing": "down",
+                    "hp": 80,
+                    "immunityTurns": 0 if turn > 8 else 8,
+                    "seenBy": ["m0"],
+                }
+                for j in range(10)
+            ]
+            st_b = PlayerResponse.model_validate(
+                {
+                    "roundId": "r-convoy-bench",
+                    "turnNo": turn,
+                    "size": [823, 823],
+                    "cells": corridor_cells[:350],
+                    "mice": mice_b,
+                    "enemy": enemies_b,
+                }
+            )
+            t0 = time.perf_counter()
+            bench_strat.decide(st_b)
+            times_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        max_ms = max(times_ms)
+        avg_ms = sum(times_ms) / len(times_ms)
+        self.assertLess(max_ms, 80.0, f"Convoy max turn time {max_ms:.2f}ms >= 80ms")
+        self.assertLess(avg_ms, 40.0, f"Convoy avg turn time {avg_ms:.2f}ms >= 40ms")
+
+    def test_convoy_phase4_stop_cell_ally_move_and_cd_enemy_forbidden(self) -> None:
+        cells = [[x, y] for x in range(415, 428) for y in range(800, 807)]
+        strat = BotStrategy()
+        # e1 at [418, 803] facing right would stop at [421, 803] to dash target [422, 803].
+        # m_move starts at [421, 803] with coins=4 (courier) so m_move does a normal Phase-7 move, NOT Phase-4 dash!
+        # e_cd2 enemy with dashCooldown=2 stands on [422, 802] -> stop_cell for any upper attacker is blocked too.
+        s = PlayerResponse.model_validate(
+            {
+                "roundId": "r-p4-convoy",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [
+                    {"id": "e1", "position": [418, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+                    {"id": "m_move", "position": [421, 803], "facing": "down", "hp": 100, "dashCooldown": 0, "pocket": {"coins": 4}},
+                ],
+                "enemy": [
+                    {"id": "target50", "position": [422, 803], "facing": "right", "hp": 50, "dashCooldown": 1, "seenBy": ["e1", "m_move"]},
+                    {"id": "e_cd2", "position": [422, 802], "facing": "left", "hp": 100, "dashCooldown": 2, "seenBy": []},
+                ],
+            }
+        )
+        cmd = strat.decide(s)
+        by_id = {c.id: c for c in cmd.mice}
+        # m_move did NOT dash -> stays on [421, 803] during Phase 4 -> e1 MUST NOT pick [421, 803] as dash stop_cell!
+        if by_id["m_move"].target is None:
+            self.assertNotEqual(by_id["e1"].target, "target50")
+
+        # Also check direct assign_surround_volley blocks enemy_cells (e.g. cd>0 enemy cell)
+        m_top = PlayerResponse.model_validate({"roundId": "r", "cells": cells, "mice": [{"id": "mt", "position": [422, 800], "facing": "down", "hp": 100}]}).mice[0]
+        e_t = PlayerResponse.model_validate({"roundId": "r", "enemy": [{"id": "et", "position": [422, 803], "facing": "down", "hp": 50, "seenBy": ["mt"]}]}).enemy[0]
+        dc_blocked_by_enemy = DashCandidate(
+            mouse=m_top, enemy=e_t, path=[(422, 801), (422, 802), (422, 803)], stop_cell=(422, 802), damage=50, use_boost=False, pre_cell_score=50.0, side_slot="back"
+        )
+        self.assertEqual(
+            assign_surround_volley(e_t, [dc_blocked_by_enemy], set(), set(), [], enemy_cells={(422, 802)}),
+            [],
+        )
+
+    def test_convoy_20hp_single_attacker_and_cheese_reserve(self) -> None:
+        cells = [[x, y] for x in range(415, 430) for y in range(798, 808)]
+        cmd = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-20hp-c",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "mice": [
+                        {"id": "esc1", "position": [418, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+                        {"id": "esc2", "position": [423, 800], "facing": "down", "hp": 100, "dashCooldown": 0},
+                        {"id": "esc3", "position": [426, 803], "facing": "left", "hp": 100, "dashCooldown": 0},
+                    ],
+                    "enemy": [
+                        {"id": "e20", "position": [423, 803], "facing": "right", "hp": 20, "dashCooldown": 1, "seenBy": ["esc1", "esc2", "esc3"]},
+                    ],
+                }
+            )
+        )
+        dashes = [c for c in cmd.mice if c.target == "e20"]
+        self.assertEqual(len(dashes), 1)
+
+        # Reserve last 1 cheese: dash >8 steps away MUST NOT set boost=True when pocket.cheese == 1
+        cmd_no_boost = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-res-cheese",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": [[x, y] for x in range(405, 430) for y in range(801, 806)],
+                    "mice": [
+                        {"id": "esc", "position": [410, 803], "facing": "right", "hp": 100, "dashCooldown": 0, "pocket": {"cheese": 1}},
+                    ],
+                    "enemy": [
+                        {"id": "efar", "position": [421, 803], "facing": "right", "hp": 50, "dashCooldown": 1, "seenBy": ["esc"]},
+                    ],
+                }
+            )
+        )
+        self.assertIsNone(cmd_no_boost.mice[0].target)
+
+    def test_convoy_courier_coins3_prefers_heal_facing_kite_over_attack(self) -> None:
+        cells = [[x, y] for x in range(405, 430) for y in range(790, 810)]
+
+        # 1) Courier coins=3 refuses off-path farm dash even with hp=100, dashCooldown=0
+        cmd_no_farm = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-c-nofarm",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "mice": [
+                        {"id": "c3", "position": [411, 803], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0, "pocket": {"coins": 3}},
+                    ],
+                    "enemy": [
+                        {"id": "e_side", "position": [416, 803], "facing": "right", "hp": 50, "dashCooldown": 1, "seenBy": ["c3"]},
+                    ],
+                }
+            )
+        )
+        self.assertIsNone(cmd_no_farm.mice[0].target)
+
+        # 2) Courier coins=3, hp=50, cheese=1 under cd=0 threat chooses heal: 1
+        cmd_heal = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-c-heal",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "mice": [
+                        {"id": "c3", "position": [411, 803], "facing": "up", "hp": 50, "speed": 5, "dashCooldown": 0, "pocket": {"coins": 3, "cheese": 1}},
+                    ],
+                    "enemy": [
+                        {"id": "e_cd0", "position": [411, 806], "facing": "up", "hp": 40, "dashCooldown": 0, "seenBy": ["c3"]},
+                    ],
+                }
+            )
+        )
+        self.assertEqual(cmd_heal.mice[0].heal, 1)
+        self.assertIsNone(cmd_heal.mice[0].target)
+
+        # 3) Courier coins=3, hp=50, cheese=0 facing away -> defensive facing save instead of attacking
+        cmd_fac = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-c-fac",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "mice": [
+                        {"id": "c3", "position": [411, 803], "facing": "up", "hp": 50, "speed": 5, "dashCooldown": 0, "pocket": {"coins": 3, "cheese": 0}},
+                    ],
+                    "enemy": [
+                        {"id": "e_cd0", "position": [411, 806], "facing": "up", "hp": 40, "dashCooldown": 0, "seenBy": ["c3"]},
+                    ],
+                }
+            )
+        )
+        self.assertIn(cmd_fac.mice[0].facing, ("down", "left", "right"))
+        self.assertIsNone(cmd_fac.mice[0].target)
+
+        # 4) Courier coins=3, hp=45, cheese=0, dashCooldown=1 near cd<=1 enemy -> kites away full speed
+        cmd_kite = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-c-kite",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "mice": [
+                        {"id": "c3", "position": [415, 800], "facing": "up", "hp": 45, "speed": 5, "dashCooldown": 1, "pocket": {"coins": 3, "cheese": 0}},
+                    ],
+                    "enemy": [
+                        {"id": "e_chaser", "position": [415, 805], "facing": "up", "hp": 100, "dashCooldown": 1, "seenBy": ["c3"]},
+                    ],
+                }
+            )
+        )
+        kite_p = cmd_kite.mice[0].path or []
+        self.assertEqual(len(kite_p), 5)
+        self.assertGreater(abs(kite_p[-1][0] - 415) + abs(kite_p[-1][1] - 805), 5)
+
+        # 5) Safe on-path kill along route to EXIT with zero other cd<=1 threats IS permitted
+        cmd_safe = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-c-safe",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "mice": [
+                        {"id": "c3", "position": [411, 803], "facing": "up", "hp": 100, "speed": 5, "dashCooldown": 0, "pocket": {"coins": 3}},
+                    ],
+                    "enemy": [
+                        {"id": "e_blk", "position": [411, 797], "facing": "up", "hp": 50, "dashCooldown": 1, "seenBy": ["c3"]},
+                    ],
+                }
+            )
+        )
+        self.assertEqual(cmd_safe.mice[0].target, "e_blk")
+
+    def test_convoy_escort_protect_courier_and_piracy_with_bag_drop(self) -> None:
+        cells = [[x, y] for x in range(405, 430) for y in range(790, 812)]
+
+        # 1) Courier threat priority (#1): enemy within boosted+boots range (<= 13) of our courier beats closer random enemy
+        cmd_prot = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-prot",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "mice": [
+                        {"id": "c1", "position": [411, 795], "facing": "up", "hp": 100, "dashCooldown": 1, "pocket": {"coins": 4}},
+                        {"id": "esc", "position": [416, 800], "facing": "left", "hp": 100, "dashCooldown": 0},
+                    ],
+                    "enemy": [
+                        {"id": "e_rand", "position": [413, 806], "facing": "left", "hp": 30, "dashCooldown": 2, "seenBy": ["esc"]},
+                        {
+                            "id": "e_threat",
+                            "position": [412, 805],
+                            "facing": "left",
+                            "hp": 50,
+                            "dashCooldown": 0,
+                            "equipment": {"boots": 1},
+                            "pocket": {"cheese": 1},
+                            "seenBy": ["esc"],
+                        },
+                    ],
+                }
+            )
+        )
+        esc_cmd = next(m for m in cmd_prot.mice if m.id == "esc")
+        self.assertEqual(esc_cmd.target, "e_threat")
+
+        # 2) Piracy priority (#2): escort prioritizes 4-coin enemy over closer empty enemy, then caches drop bag for courier
+        strat_pir = BotStrategy()
+        cmd_pir1 = strat_pir.decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-piracy",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "mice": [
+                        {"id": "esc", "position": [414, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+                        {"id": "c1", "position": [412, 804], "facing": "up", "hp": 100, "dashCooldown": 1, "pocket": {"coins": 2}},
+                        {"id": "c2", "position": [411, 805], "facing": "up", "hp": 100, "dashCooldown": 1, "pocket": {"coins": 4}},
+                    ],
+                    "enemy": [
+                        {"id": "e_empty", "position": [416, 803], "facing": "right", "hp": 50, "dashCooldown": 1, "pocket": {"coins": 0}, "seenBy": ["esc"]},
+                        {"id": "e_pirate", "position": [418, 803], "facing": "right", "hp": 50, "dashCooldown": 1, "pocket": {"coins": 4}, "seenBy": ["esc"]},
+                    ],
+                }
+            )
+        )
+        esc_p1 = next(m for m in cmd_pir1.mice if m.id == "esc")
+        self.assertEqual(esc_p1.target, "e_pirate")
+
+        # Turn 21: e_pirate vanished, masked mystery bag sits at [418, 803] -> promoted in piracy_bags & c1 pursues it!
+        cmd_pir2 = strat_pir.decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-piracy",
+                    "turnNo": 21,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "bags": [{"position": [418, 803]}],
+                    "mice": [
+                        {"id": "esc", "position": [417, 803], "facing": "right", "hp": 100, "dashCooldown": 4},
+                        {"id": "c1", "position": [412, 804], "facing": "up", "hp": 100, "dashCooldown": 0, "pocket": {"coins": 2}},
+                        {"id": "c2", "position": [411, 805], "facing": "up", "hp": 100, "dashCooldown": 0, "pocket": {"coins": 4}},
+                    ],
+                }
+            )
+        )
+        self.assertIn((418, 803), strat_pir.world.piracy_bags)
+        c1_p2 = next(m for m in cmd_pir2.mice if m.id == "c1")
+        self.assertTrue(c1_p2.path)
+        assert c1_p2.path is not None
+        self.assertGreater(c1_p2.path[-1][0], 412)
+
+    def test_convoy_immune_enemy_dash_threat_triggers_facing_and_heal(self) -> None:
+        cells = [[x, y] for x in range(408, 425) for y in range(795, 810)]
+
+        # Enemy has immunityTurns=4 (cannot be dashed by us), but dashCooldown=0 (CAN break immunity to hit us!)
+        cmd_fac = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-imm-fac",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "mice": [
+                        {"id": "m1", "position": [416, 803], "facing": "right", "hp": 60, "dashCooldown": 0, "pocket": {"cheese": 0}},
+                    ],
+                    "enemy": [
+                        {"id": "e_imm", "position": [412, 803], "facing": "right", "hp": 40, "dashCooldown": 0, "immunityTurns": 4, "seenBy": ["m1"]},
+                    ],
+                }
+            )
+        )
+        self.assertIsNone(cmd_fac.mice[0].target)
+        self.assertIn(cmd_fac.mice[0].facing, ("left", "up", "down"))
+
+        cmd_heal = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-imm-heal",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "mice": [
+                        {"id": "m1", "position": [416, 803], "facing": "right", "hp": 50, "dashCooldown": 0, "pocket": {"cheese": 1, "coins": 2}},
+                    ],
+                    "enemy": [
+                        {"id": "e_imm", "position": [412, 803], "facing": "right", "hp": 40, "dashCooldown": 0, "immunityTurns": 4, "seenBy": ["m1"]},
+                    ],
+                }
+            )
+        )
+        self.assertEqual(cmd_heal.mice[0].heal, 1)
+        self.assertIsNone(cmd_heal.mice[0].target)
+
+    def test_convoy_brawl_edge_bypass_stagger_seenby_and_25turn_0invalid_sim(self) -> None:
+        import time
+
+        # 1) Brawl epicenter edge bypass: tA & tB enemies cluster at [411, 797], side bypass at x=406 is open
+        arena_cells = [[x, y] for x in range(405, 418) for y in range(788, 806)]
+        cmd_brawl = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-brawl",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": arena_cells,
+                    "mice": [
+                        {"id": "c1", "position": [411, 804], "facing": "up", "hp": 100, "speed": 5, "pocket": {"coins": 4}},
+                    ],
+                    "enemy": [
+                        {"id": "eA", "teamId": "teamA", "position": [411, 797], "facing": "down", "hp": 100, "dashCooldown": 0},
+                        {"id": "eB", "teamId": "teamB", "position": [412, 796], "facing": "up", "hp": 100, "dashCooldown": 0},
+                    ],
+                }
+            )
+        )
+        b_path = cmd_brawl.mice[0].path or []
+        self.assertTrue(b_path)
+        self.assertNotEqual(b_path[-1][0], 411, f"Courier walked straight into brawl core: {b_path}")
+
+        # 2) Contested brawl free kill prefers back(50) over closer front(20) to out-damage 3rd team
+        cmd_contest = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-brawl-kill",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": [[x, y] for x in range(410, 435) for y in range(798, 808)],
+                    "mice": [
+                        {"id": "esc_front", "position": [425, 803], "facing": "left", "hp": 100, "dashCooldown": 0},
+                        {"id": "esc_back", "position": [415, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+                    ],
+                    "enemy": [
+                        {"id": "e_target", "teamId": "tA", "position": [422, 803], "facing": "right", "hp": 20, "dashCooldown": 2, "seenBy": ["esc_front", "esc_back"]},
+                        {"id": "e_third", "teamId": "tB", "position": [422, 808], "facing": "up", "hp": 100, "dashCooldown": 0, "seenBy": []},
+                    ],
+                }
+            )
+        )
+        self.assertEqual(next(c.id for c in cmd_contest.mice if c.target == "e_target"), "esc_back")
+
+        # 3) Staggered movement in a 3-wide corridor [410..412] avoids single-line seenBy queuing
+        corr3 = [[x, y] for x in range(410, 413) for y in range(770, 806)]
+        cmd_stag = BotStrategy().decide(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-stagger",
+                    "turnNo": 20,
+                    "size": [823, 823],
+                    "cells": corr3,
+                    "mice": [
+                        {"id": "c1", "position": [411, 795], "facing": "up", "hp": 100, "speed": 5, "pocket": {"coins": 4}},
+                        {"id": "e1", "position": [411, 797], "facing": "up", "hp": 100, "speed": 5},
+                        {"id": "e2", "position": [411, 799], "facing": "up", "hp": 100, "speed": 5},
+                    ],
+                }
+            )
+        )
+        end_xs = {c.path[-1][0] for c in cmd_stag.mice if c.path}
+        self.assertGreaterEqual(len(end_xs), 2, f"All mice queued in 1 straight line: {cmd_stag.mice}")
+
+        # 4) 25-turn 7-mouse simulation: validate 0 invalid moves & < 80 ms per turn
+        sim_cells = {(x, y) for x in range(407, 417) for y in range(690, 806)}
+        sim_walls = {(406, y) for y in range(689, 807)} | {(417, y) for y in range(689, 807)}
+        sim_mice = [
+            {"id": f"m{i}", "position": [409 + (i % 4), 802 + (i // 4)], "facing": "up", "speed": 7 if i == 0 else 5, "hp": 100, "dashCooldown": 0, "pocket": {"coins": 3 if i < 2 else 0, "cheese": 1 if i < 4 else 0}, "equipment": {"boots": 1 if i == 0 else 0, "cap": 1 if i == 2 else 0}}
+            for i in range(7)
+        ]
+        sim_enemies = [
+            {"id": "ep", "teamId": "t1", "position": [411, 785], "facing": "down", "hp": 50, "speed": 5, "dashCooldown": 1, "immunityTurns": 0, "pocket": {"coins": 4}},
+            {"id": "e_im", "teamId": "t1", "position": [413, 770], "facing": "left", "hp": 100, "speed": 5, "dashCooldown": 0, "immunityTurns": 5},
+            {"id": "e_b1", "teamId": "t2", "position": [409, 750], "facing": "right", "hp": 90, "speed": 5, "dashCooldown": 0, "immunityTurns": 0},
+            {"id": "e_b2", "teamId": "t3", "position": [410, 745], "facing": "left", "hp": 90, "speed": 5, "dashCooldown": 0, "immunityTurns": 0},
+        ]
+        sim_strat = BotStrategy()
+        for t in range(1, 26):
+            for e in sim_enemies:
+                e["seenBy"] = [mp["id"] for mp in sim_mice if abs(mp["position"][0] - e["position"][0]) + abs(mp["position"][1] - e["position"][1]) <= 15]
+            ball_x = 408 + ((t * 6) % 8)
+            st_sim = PlayerResponse.model_validate(
+                {
+                    "roundId": "r-sim25",
+                    "turnNo": t,
+                    "size": [823, 823],
+                    "cells": [list(c) for c in sim_cells if abs(c[1] - sim_mice[0]["position"][1]) <= 45],
+                    "walls": [list(w) for w in sim_walls if abs(w[1] - sim_mice[0]["position"][1]) <= 45],
+                    "traps": [{"type": "ball", "position": [ball_x, 760], "facing": "right", "active": True}],
+                    "mice": sim_mice,
+                    "enemy": sim_enemies,
+                }
+            )
+            t0 = time.perf_counter()
+            cmd_sim = sim_strat.decide(st_sim)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(dt_ms, 80.0, f"Sim turn {t} exceeded 80ms: {dt_ms:.2f}ms")
+
+            mp_map = {mp["id"]: mp for mp in sim_mice}
+            en_map = {e["id"]: e for e in sim_enemies}
+            end_positions: list[tuple[int, int]] = []
+            for cm in cmd_sim.mice:
+                mp = mp_map[cm.id]
+                cur = tuple(mp["position"])
+                if cm.target is not None:
+                    tgt = en_map[cm.target]
+                    self.assertEqual(mp["dashCooldown"], 0)
+                    self.assertEqual(tgt["immunityTurns"], 0)
+                    self.assertIn(cm.id, tgt["seenBy"])
+                    self.assertTrue(cm.path)
+                    assert cm.path is not None
+                    self.assertEqual(tuple(cm.path[-1]), tuple(tgt["position"]))
+                    prev = cur
+                    for st in cm.path[:-1]:
+                        stp = (st[0], st[1])
+                        self.assertEqual(abs(stp[0] - prev[0]) + abs(stp[1] - prev[1]), 1)
+                        self.assertIn(stp, sim_cells)
+                        prev = stp
+                    stop_c = prev
+                    fv = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}[mp["facing"]]
+                    self.assertEqual((tgt["position"][0] - stop_c[0], tgt["position"][1] - stop_c[1]), fv)
+                    mp["position"] = [stop_c[0], stop_c[1]]
+                    mp["dashCooldown"] = 4
+                    end_positions.append(stop_c)
+                    sim_enemies[:] = [ee for ee in sim_enemies if ee["id"] != cm.target or tgt["hp"] > 50]
+                elif cm.heal is not None:
+                    self.assertGreater(mp["pocket"]["cheese"], 0)
+                    mp["pocket"]["cheese"] -= 1
+                    mp["hp"] = min(100, mp["hp"] + 50)
+                    end_positions.append(cur)
+                elif cm.facing is not None:
+                    mp["facing"] = cm.facing
+                    end_positions.append(cur)
+                else:
+                    self.assertTrue(cm.path, f"Empty move command on turn {t}: {cm}")
+                    assert cm.path is not None
+                    self.assertLessEqual(len(cm.path), mp["speed"])
+                    prev = cur
+                    for st in cm.path:
+                        stp = (st[0], st[1])
+                        self.assertEqual(abs(stp[0] - prev[0]) + abs(stp[1] - prev[1]), 1)
+                        self.assertNotIn(stp, sim_walls)
+                        prev = stp
+                    mp["position"] = [prev[0], prev[1]]
+                    end_positions.append(prev)
+                en_map = {e["id"]: e for e in sim_enemies}
+            self.assertEqual(len(end_positions), len(set(end_positions)), f"Ally end-cell collision on turn {t}")
+            for mp in sim_mice:
+                if mp["dashCooldown"] > 0:
+                    mp["dashCooldown"] -= 1
+            for e in sim_enemies:
+                if e["immunityTurns"] > 0:
+                    e["immunityTurns"] -= 1
 
 
 if __name__ == "__main__":

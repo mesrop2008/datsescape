@@ -59,6 +59,10 @@ class JsonlRoundLogger:
         move_status: int,
         move_errors: list[str],
         elapsed_ms: float,
+        arena_ms: float = 0.0,
+        plan_ms: float = 0.0,
+        move_ms: float = 0.0,
+        limit_ms: float = 0.0,
     ) -> None:
         round_id = raw_arena.get("roundId", "unknown")
         path = self.log_dir / f"{_safe_filename(str(round_id))}.jsonl"
@@ -67,6 +71,10 @@ class JsonlRoundLogger:
             "roundId": round_id,
             "turnNo": raw_arena.get("turnNo"),
             "elapsedMs": round(elapsed_ms, 2),
+            "arenaMs": round(arena_ms, 2),
+            "planMs": round(plan_ms, 2),
+            "moveMs": round(move_ms, 2),
+            "limitMs": round(limit_ms, 2),
             "moveStatus": move_status,
             "moveErrors": move_errors,
             "arena": raw_arena,
@@ -137,15 +145,15 @@ class BotRunner:
         return self._active_round
 
     def _maybe_fetch_invalid_api_logs(self, state: PlayerResponse, arena_received_at: float) -> None:
-        """Fetch GET /api/logs after move submission when reason='invalid' occurred, respecting 3 req/s."""
-        if not self._pending_invalid_log_check:
+        """Fetch GET /api/logs only post-move when live mice exist, slack time > 0.65s, and slots are free."""
+        if not self._pending_invalid_log_check or not state.mice:
             return
         now = time.monotonic()
         if (now - self._last_api_logs_fetch_at) < 1.5:
             return
         remaining_in_turn = state.nextTurnIn - (now - arena_received_at)
         slot_wait = self.client.limiter.time_until_n_slots_free(1)
-        if remaining_in_turn <= 0.45 or slot_wait >= min(0.25, remaining_in_turn - 0.25):
+        if remaining_in_turn <= 0.65 or slot_wait > 0.0:
             return
         self._pending_invalid_log_check = False
         self._last_api_logs_fetch_at = now
@@ -174,8 +182,11 @@ class BotRunner:
     def run_once(self) -> bool:
         """Execute a single turn check + move cycle. Returns True if a move was submitted."""
         try:
+            arena_t0 = time.monotonic()
             state, raw_arena = self.client.get_arena()
             arena_received_at = time.monotonic()
+            arena_ms = (arena_received_at - arena_t0) * 1000.0
+            arena_limit_ms = self.client.last_limit_wait_ms
         except ApiError as exc:
             logger.warning("Arena request returned %s", exc)
             self.turn_logger.write_event(self._tracked_round_id, "arena_api_error", str(exc))
@@ -198,17 +209,17 @@ class BotRunner:
         if turn_key == self._last_turn_key:
             slot_wait = self.client.limiter.time_until_n_slots_free(2)
             base_wait = (
-                max(0.05, min(state.nextTurnIn + 0.02, 0.55))
+                max(0.03, min(state.nextTurnIn + 0.025, 0.55))
                 if state.nextTurnIn > 0
                 else 0.25
             )
-            time.sleep(max(base_wait, min(slot_wait, 0.65)))
+            time.sleep(max(base_wait, min(slot_wait, 0.55)))
             return False
 
-        # If turn almost expired on the wire (< 80ms), don't waste a rate-limit slot on a late POST.
+        # If turn almost expired on the wire (< 80ms), wait past turn tick without burning a late POST slot.
         if 0.0 < state.nextTurnIn < 0.08:
             slot_wait = self.client.limiter.time_until_n_slots_free(2)
-            time.sleep(max(state.nextTurnIn + 0.03, min(slot_wait, 0.65)))
+            time.sleep(max(state.nextTurnIn + 0.025, min(slot_wait, 0.55)))
             return False
 
         if self._last_turn_key is not None and self._last_turn_key[0] != state.roundId:
@@ -244,10 +255,14 @@ class BotRunner:
         except Exception as exc:
             logger.exception("Strategy error on round %s turn %s: %s", state.roundId, state.turnNo, exc)
             cmd = CommandPlayer(roundId=state.roundId, turnNo=state.turnNo, mice=[])
+        plan_ms = (time.monotonic() - t0) * 1000.0
 
         status = 0
         errors: list[str] = []
+        move_ms = 0.0
+        move_limit_ms = 0.0
         if cmd.mice or cmd.recall:
+            move_t0 = time.monotonic()
             try:
                 status, pub_err = self.client.send_move(cmd)
                 errors = pub_err.errors
@@ -265,16 +280,30 @@ class BotRunner:
                 errors = [str(exc)]
                 logger.warning("Failed sending move on turn %s: %s", state.turnNo, exc)
                 self.client.reset_connection()
+            move_ms = (time.monotonic() - move_t0) * 1000.0
+            move_limit_ms = self.client.last_limit_wait_ms
 
+        limit_ms = arena_limit_ms + move_limit_ms
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         self._last_turn_key = turn_key
-        self.turn_logger.write_turn(raw_arena, cmd, status, errors, elapsed_ms)
+        self.turn_logger.write_turn(
+            raw_arena,
+            cmd,
+            status,
+            errors,
+            elapsed_ms,
+            arena_ms=arena_ms,
+            plan_ms=plan_ms,
+            move_ms=move_ms,
+            limit_ms=limit_ms,
+        )
 
-        # Refresh /api/rounds or /api/logs only AFTER sending move, and only when safe for rate limit.
-        self._maybe_fetch_invalid_api_logs(state, arena_received_at)
-        remaining_in_turn = state.nextTurnIn - (time.monotonic() - arena_received_at)
-        if remaining_in_turn > 0.75:
-            self._refresh_rounds_if_needed(force=False)
+        # Avoid non-essential background HTTP calls during respawn wait (len(mice)==0) or near turn boundary.
+        if state.mice:
+            self._maybe_fetch_invalid_api_logs(state, arena_received_at)
+            remaining_in_turn = state.nextTurnIn - (time.monotonic() - arena_received_at)
+            if remaining_in_turn > 0.90 and self.client.limiter.time_until_n_slots_free(3) == 0.0:
+                self._refresh_rounds_if_needed(force=False)
 
         coins_carried = sum(m.pocket.coins for m in state.mice)
         if state.roundId != self._tracked_round_id:
@@ -289,7 +318,7 @@ class BotRunner:
         self._prev_coins_by_id = {m.id: m.pocket.coins for m in state.mice}
 
         logger.info(
-            "round=%s turn=%d mice=%d enemies=%d coinsHeld=%d evacs=%d estPts=%d nextTurnIn=%.2fs calc=%.0fms",
+            "round=%s turn=%d mice=%d enemies=%d coinsHeld=%d evacs=%d estPts=%d nextTurnIn=%.2fs arena=%.0fms plan=%.0fms move=%.0fms limit=%.0fms calc=%.0fms",
             state.roundId,
             state.turnNo,
             len(state.mice),
@@ -298,6 +327,10 @@ class BotRunner:
             self._evac_count,
             self._est_evac_points,
             state.nextTurnIn,
+            arena_ms,
+            plan_ms,
+            move_ms,
+            limit_ms,
             elapsed_ms,
         )
 
@@ -307,13 +340,13 @@ class BotRunner:
         if "current turn is" in err_text:
             slot_wait = self.client.limiter.time_until_n_slots_free(2)
             if slot_wait > 0.01:
-                time.sleep(min(slot_wait, 0.65))
+                time.sleep(min(slot_wait, 0.55))
             return True
 
-        # Account for elapsed calculation/network time since /api/arena was received.
+        # Wake slightly AFTER turn rollover to avoid premature stale GETs that waste rate-limit slots.
         remaining_in_turn = state.nextTurnIn - (time.monotonic() - arena_received_at)
         if state.nextTurnIn > 0.0:
-            wait_for = max(0.04, min(remaining_in_turn - 0.05, 1.5))
+            wait_for = max(0.04, min(remaining_in_turn + 0.025, 1.55))
         else:
             wait_for = 0.25
         time.sleep(wait_for)
