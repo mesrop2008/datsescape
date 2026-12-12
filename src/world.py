@@ -143,8 +143,10 @@ class WorldMemory:
     recent_positions: dict[str, deque[Coord]] = field(default_factory=dict)
     temp_blocked_cells: dict[Coord, int] = field(default_factory=dict)
 
-    # Enemy tracking (AFK / stationary detection)
+    # Enemy tracking (AFK / stationary & 1-turn displacement velocity)
     enemy_last_pos: dict[str, Coord] = field(default_factory=dict)
+    enemy_last_seen_turn: dict[str, int] = field(default_factory=dict)
+    enemy_velocity: dict[str, Coord] = field(default_factory=dict)
     enemy_afk_turns: dict[str, int] = field(default_factory=dict)
     max_seen_immunity: int = 0
 
@@ -245,6 +247,8 @@ class WorldMemory:
         self.recent_positions.clear()
         self.temp_blocked_cells.clear()
         self.enemy_last_pos.clear()
+        self.enemy_last_seen_turn.clear()
+        self.enemy_velocity.clear()
         self.enemy_afk_turns.clear()
         self.max_seen_immunity = 0
         self.visible_now.clear()
@@ -318,6 +322,7 @@ class WorldMemory:
         paths_match_prev_turn = self.last_command_turn == (turn - 1)
         newly_blocked_static: set[Coord] = set()
         teleported_this_turn: set[str] = set()
+        dashed_this_turn: set[str] = set()
         trap_hit_cells_this_turn: set[Coord] = set()
 
         # 0. Extract API map hints early so center is available when evaluating teleport shortcuts.
@@ -331,6 +336,8 @@ class WorldMemory:
         for mv in state.moves:
             if mv.reason == "teleport":
                 teleported_this_turn.add(mv.mouseId)
+            if mv.action == "dash":
+                dashed_this_turn.add(mv.mouseId)
 
             planned = (
                 self.last_command_paths.get(mv.mouseId, [])
@@ -431,7 +438,7 @@ class WorldMemory:
             self.last_update_turn = turn
             return
 
-        # 4. Wave respawn detection (after 0 alive mice, new UUIDs, OR whole-squad jump > speed + 6 without teleport).
+        # 4. Wave respawn detection (after 0 alive mice, new UUIDs, OR whole-squad jump > max movement without teleport).
         cur_ids = {m.id for m in state.mice}
         new_ids = cur_ids - self.prev_mouse_ids
         big_non_teleport_jump = False
@@ -443,7 +450,10 @@ class WorldMemory:
                 for m in shared:
                     prev_p = self.prev_mouse_pos[m.id]
                     if m.id not in teleported_this_turn:
-                        max_expected = max(m.speed, self.prev_mouse_speed.get(m.id, m.speed)) + 6
+                        if m.id in dashed_this_turn:
+                            max_expected = max(m.boosted_dash_range, 14) + 2
+                        else:
+                            max_expected = max(m.speed, self.prev_mouse_speed.get(m.id, m.speed)) + 6
                         if manhattan(m.pos, prev_p) > max_expected:
                             jumped += 1
                             silent_teleported.append((m, prev_p))
@@ -507,20 +517,26 @@ class WorldMemory:
             if m.pos not in trap_hit_cells_this_turn and m.pos not in self.known_traps and m.pos not in self.known_teleports:
                 self._mark_verified_safe(m.pos)
 
-        # Update dynamic spawn immunity ceiling observed so far (e.g. 4 in old rules, 8 in patch)
+        # Update dynamic spawn immunity ceiling observed so far (e.g. 4 in old rules, 7-8 in patch)
         for m in state.mice:
             if m.immunityTurns > self.max_seen_immunity:
                 self.max_seen_immunity = m.immunityTurns
         for e in state.enemy:
             if e.immunityTurns > self.max_seen_immunity:
                 self.max_seen_immunity = e.immunityTurns
-        enemy_spawn_imm_thresh = max(4, self.max_seen_immunity - 1)
+        enemy_spawn_imm_thresh = max(4, self.max_seen_immunity)
 
-        # Pre-ban freshly spawned enemy pockets (walked[0..2] when immunityTurns >= dynamic spawn threshold) and learn safe enemy trails.
+        # Learn verified safe enemy trails. Only pre-ban enemy spawn cells if stationary in alcove
+        # or slow-speed (<=5); at speed=8, walked[-4:] is already out on the main outer ring!
         protected_own_cells = self.spawn_cells | self.current_wave_spawn_cells | {m.pos for m in state.mice}
         for e in state.enemy:
             if e.immunityTurns >= enemy_spawn_imm_thresh:
-                ban_pts = [to_coord(wp) for wp in e.walked[:3]] if e.walked else [e.pos]
+                if not e.walked:
+                    ban_pts = [e.pos]
+                elif e.speed <= 5:
+                    ban_pts = [to_coord(wp) for wp in e.walked[:3]]
+                else:
+                    ban_pts = []
                 for bpos in ban_pts:
                     if bpos not in protected_own_cells:
                         if bpos not in self.blocked_spawn_cells:
@@ -601,9 +617,20 @@ class WorldMemory:
             ):
                 self.ball_hotspots[m.pos] = turn + 10
 
-        # 8. Track stationary / AFK enemies across turns.
+        # 8. Track stationary / AFK enemies and 1-turn displacement velocity across turns.
         for e in state.enemy:
             prev_epos = self.enemy_last_pos.get(e.id)
+            prev_eturn = self.enemy_last_seen_turn.get(e.id, -999)
+            if prev_epos is not None and prev_eturn == turn - 1:
+                dx_e = e.pos[0] - prev_epos[0]
+                dy_e = e.pos[1] - prev_epos[1]
+                if abs(dx_e) + abs(dy_e) <= max(e.boosted_dash_range, e.speed) + 2:
+                    self.enemy_velocity[e.id] = (dx_e, dy_e)
+                else:
+                    self.enemy_velocity.pop(e.id, None)
+            else:
+                self.enemy_velocity.pop(e.id, None)
+
             if e.walked:
                 self.enemy_afk_turns[e.id] = 0
             elif prev_epos == e.pos:
@@ -611,6 +638,7 @@ class WorldMemory:
             else:
                 self.enemy_afk_turns[e.id] = 1
             self.enemy_last_pos[e.id] = e.pos
+            self.enemy_last_seen_turn[e.id] = turn
 
         # 9. Update persistent loot memory for currently visible cells.
         self._update_loot(state)
@@ -626,7 +654,7 @@ class WorldMemory:
         self.prev_enemy_threat_mice = {
             m.id
             for m in state.mice
-            if any(manhattan(m.pos, e.pos) <= 13 for e in state.enemy)
+            if any(manhattan(m.pos, e.pos) <= e.boosted_dash_range + 1 for e in state.enemy)
         }
 
         # 12. Maintain persistent incremental connected-component & frontier epoch state.

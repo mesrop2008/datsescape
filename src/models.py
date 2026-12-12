@@ -10,6 +10,11 @@ Coord = tuple[int, int]
 Facing = Literal["up", "down", "left", "right"]
 EquipKind = Literal["boots", "belt", "armor", "cap"]
 
+BASE_MOUSE_SPEED = 8
+BASE_DASH_RANGE = 11
+BOOST_DASH_BONUS = 3
+BOOTS_DASH_BONUS = 2
+
 
 def to_coord(pair: list[int] | tuple[int, int]) -> Coord:
     return (int(pair[0]), int(pair[1]))
@@ -32,7 +37,7 @@ class Mouse(BaseModel):
     position: list[int]
     facing: str = "up"
     hp: int = 100
-    speed: int = 5
+    speed: int = BASE_MOUSE_SPEED
     dashCooldown: int = 0
     immunityTurns: int = 0
     pocket: MousePocket = Field(default_factory=MousePocket)
@@ -52,13 +57,13 @@ class Mouse(BaseModel):
 
     @property
     def dash_range(self) -> int:
-        # Base dash range is 8 steps (+2 with boots).
-        return 8 + (2 if self.equipment.boots > 0 else 0)
+        # Base dash range is 11 steps (+2 with boots).
+        return BASE_DASH_RANGE + (BOOTS_DASH_BONUS if self.equipment.boots > 0 else 0)
 
     @property
     def boosted_dash_range(self) -> int:
-        # Boosted dash range is 11 steps (+2 with boots).
-        return 11 + (2 if self.equipment.boots > 0 else 0)
+        # Boosted dash range is 14 steps (+2 with boots).
+        return self.dash_range + BOOST_DASH_BONUS
 
 
 class EnemyMouse(BaseModel):
@@ -67,7 +72,7 @@ class EnemyMouse(BaseModel):
     position: list[int]
     facing: str = "up"
     hp: int = 100
-    speed: int = 5
+    speed: int = BASE_MOUSE_SPEED
     dashCooldown: int = 0
     immunityTurns: int = 0
     pocket: MousePocket = Field(default_factory=MousePocket)
@@ -78,6 +83,18 @@ class EnemyMouse(BaseModel):
     @property
     def pos(self) -> Coord:
         return to_coord(self.position)
+
+    @property
+    def dash_range(self) -> int:
+        return BASE_DASH_RANGE + (BOOTS_DASH_BONUS if self.equipment.boots > 0 else 0)
+
+    @property
+    def boosted_dash_range(self) -> int:
+        return self.dash_range + BOOST_DASH_BONUS
+
+    @property
+    def max_threat_range(self) -> int:
+        return self.boosted_dash_range if self.pocket.cheese >= 1 else self.dash_range
 
 
 class LootBag(BaseModel):

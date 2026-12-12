@@ -90,6 +90,8 @@ def local_bfs_scan(
     dead_end_cost: float = 45.0,
     reserved_steps: Optional[set[tuple[int, Coord]]] = None,
     reserved_ends: Optional[set[Coord]] = None,
+    reserved_edges: Optional[set[tuple[int, Coord, Coord]]] = None,
+    reserved_end_max_step: int = 10,
 ) -> LocalScanResult:
     """Weighted bounded scan (radius <= max_radius, <= max_nodes) over known walkable cells."""
     dist: dict[Coord, int] = {start: 0}
@@ -101,6 +103,7 @@ def local_bfs_scan(
         or bool(dead_ends)
         or bool(reserved_steps)
         or bool(reserved_ends)
+        or bool(reserved_edges)
     )
 
     if not use_weights:
@@ -163,9 +166,11 @@ def local_bfs_scan(
             step_w = unverified_cost if (has_unv_pen and nxt not in verified_safe) else 1.0
             if dead_ends and nxt in dead_ends:
                 step_w += 1.0 if cur_in_dead else dead_end_cost
-            if nxt_step <= 8:
+            if nxt_step <= reserved_end_max_step:
                 if reserved_steps and (nxt_step, nxt) in reserved_steps:
                     step_w += 35.0
+                if reserved_edges and (nxt_step, cur, nxt) in reserved_edges:
+                    step_w += 40.0
                 if reserved_ends and nxt in reserved_ends:
                     step_w += 65.0
             nxt_c = cur_c + step_w
@@ -222,7 +227,8 @@ def astar_to_any(
     outward_penalty: float = 0.0,
     max_expansions: int = 2500,
     heuristic_weight: float = 1.0,
-    reserved_end_max_step: int = 8,
+    reserved_end_max_step: int = 10,
+    reserved_edges: Optional[set[tuple[int, Coord, Coord]]] = None,
 ) -> Optional[list[Coord]]:
     """Weighted A* strictly inside walkable (unless allow_unknown=True), with dead_ends, teleports & step conflicts."""
     goal_set = set(goals)
@@ -293,15 +299,13 @@ def astar_to_any(
                     step_cost += dead_end_cost
             if danger and nxt in danger:
                 step_cost += danger_cost
-            if reserved_steps and nxt_step <= reserved_end_max_step and (nxt_step, nxt) in reserved_steps:
-                step_cost += 35.0
-            if (
-                reserved_ends
-                and nxt_step <= reserved_end_max_step
-                and nxt in reserved_ends
-                and nxt not in goal_set
-            ):
-                step_cost += 65.0
+            if nxt_step <= reserved_end_max_step:
+                if reserved_steps and (nxt_step, nxt) in reserved_steps:
+                    step_cost += 35.0
+                if reserved_edges and (nxt_step, cur, nxt) in reserved_edges:
+                    step_cost += 40.0
+                if reserved_ends and nxt in reserved_ends and nxt not in goal_set:
+                    step_cost += 65.0
             if step_penalties:
                 step_cost += step_penalties.get(nxt, 0.0)
             if outward_from is not None and outward_penalty > 0.0:
@@ -383,7 +387,8 @@ def astar_toward_point(
     reserved_steps: Optional[set[tuple[int, Coord]]] = None,
     reserved_ends: Optional[set[Coord]] = None,
     heuristic_weight: float = 1.0,
-    reserved_end_max_step: int = 8,
+    reserved_end_max_step: int = 10,
+    reserved_edges: Optional[set[tuple[int, Coord, Coord]]] = None,
 ) -> Optional[list[Coord]]:
     """Find weighted path to `target`, or to closest reachable node to `target`."""
     if start == target:
@@ -447,15 +452,13 @@ def astar_toward_point(
                 v = visited_counts.get(nxt, 0)
                 if v > 0:
                     step_cost += min(v, 8) * visited_weight
-            if reserved_steps and nxt_step <= reserved_end_max_step and (nxt_step, nxt) in reserved_steps:
-                step_cost += 35.0
-            if (
-                reserved_ends
-                and nxt_step <= reserved_end_max_step
-                and nxt in reserved_ends
-                and nxt != target
-            ):
-                step_cost += 65.0
+            if nxt_step <= reserved_end_max_step:
+                if reserved_steps and (nxt_step, nxt) in reserved_steps:
+                    step_cost += 35.0
+                if reserved_edges and (nxt_step, cur, nxt) in reserved_edges:
+                    step_cost += 40.0
+                if reserved_ends and nxt in reserved_ends and nxt != target:
+                    step_cost += 65.0
             if step_penalties:
                 step_cost += step_penalties.get(nxt, 0.0)
             if danger and nxt in danger:
@@ -465,7 +468,9 @@ def astar_toward_point(
                 g_score[nxt] = tentative_g
                 hop_depth[nxt] = nxt_step
                 came_from[nxt] = cur
-                nh = (abs(nxt[0] - tx) + abs(nxt[1] - ty)) * (0.75 * heuristic_weight if has_teleports else heuristic_weight)
+                nh = (abs(nxt[0] - tx) + abs(nxt[1] - ty)) * (
+                    0.75 * heuristic_weight if has_teleports else heuristic_weight
+                )
                 counter += 1
                 heapq.heappush(open_heap, (tentative_g + nh, counter, nxt))
 
