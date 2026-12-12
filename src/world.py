@@ -317,6 +317,8 @@ class WorldMemory:
 
         # 1. Process last turn's move results -> learn verified_safe_cells, walls, spawns, traps, teleports.
         ball_event_mice = {tev.mouseId for tev in state.trapEvents if tev.type == "ball"}
+        cur_hp_by_id = {m.id: m.hp for m in state.mice}
+        visible_ball_corridors = [(t.pos, t.facing) for t in state.traps if t.type == "ball"]
         for mv in state.moves:
             if mv.reason == "teleport":
                 teleported_this_turn.add(mv.mouseId)
@@ -374,7 +376,16 @@ class WorldMemory:
                 if tpos is not None:
                     trap_hit_cells_this_turn.add(tpos)
                     self.verified_safe_cells.discard(tpos)
-                    if mv.mouseId in ball_event_mice:
+                    prev_hp = self.prev_mouse_hp.get(mv.mouseId)
+                    cur_hp = cur_hp_by_id.get(mv.mouseId)
+                    hp_drop = (prev_hp - cur_hp) if (prev_hp is not None and cur_hp is not None) else None
+                    is_ball_hit = (
+                        mv.mouseId in ball_event_mice
+                        or (hp_drop is not None and hp_drop >= 70)
+                        or tpos in self.ball_danger_cells
+                        or any(self._same_ball_corridor(bp, bf, tpos, bf) for bp, bf in visible_ball_corridors)
+                    )
+                    if is_ball_hit:
                         self.ball_hotspots[tpos] = turn + 10
                     else:
                         self._record_known_trap(tpos, "hatch", turn)
@@ -477,8 +488,18 @@ class WorldMemory:
             if m.pos not in trap_hit_cells_this_turn and m.pos not in self.known_traps and m.pos not in self.known_teleports:
                 self._mark_verified_safe(m.pos)
 
-        # Enemy trails (walked + current position) prove those cells have no active trap blocking/killing.
+        # Pre-ban freshly spawned enemy pockets (walked[0..2] when immunityTurns == 4) and learn safe enemy trails.
+        protected_own_cells = self.spawn_cells | self.current_wave_spawn_cells | {m.pos for m in state.mice}
         for e in state.enemy:
+            if e.immunityTurns == 4:
+                ban_pts = [to_coord(wp) for wp in e.walked[:3]] if e.walked else [e.pos]
+                for bpos in ban_pts:
+                    if bpos not in protected_own_cells:
+                        if bpos not in self.blocked_spawn_cells:
+                            self.blocked_spawn_cells.add(bpos)
+                            newly_blocked_static.add(bpos)
+                        self.verified_safe_cells.discard(bpos)
+                        self._purge_loot_at(bpos)
             for wp in e.walked:
                 self._mark_verified_safe(to_coord(wp))
             self._mark_verified_safe(e.pos)
@@ -540,9 +561,16 @@ class WorldMemory:
                 and m.id not in ball_event_mice
                 and m.id not in self.prev_enemy_threat_mice
                 and m.pos not in self.spawn_cells
+                and m.pos not in self.ball_danger_cells
             ):
                 self.verified_safe_cells.discard(m.pos)
                 self._record_known_trap(m.pos, "hatch", turn)
+            elif (
+                prev_hp is not None
+                and (prev_hp - m.hp) == 75
+                and m.id not in self.prev_enemy_threat_mice
+            ):
+                self.ball_hotspots[m.pos] = turn + 10
 
         # 8. Track stationary / AFK enemies across turns.
         for e in state.enemy:
@@ -702,7 +730,7 @@ class WorldMemory:
             pos=pos,
             trap_type=trap_type,
             triggered_turn=turn,
-            reactivate_turn=turn + 6,
+            reactivate_turn=turn + 5,
         )
         self.raw_frontier_cells.discard(pos)
         self.active_frontiers.discard(pos)
@@ -1203,21 +1231,21 @@ class WorldMemory:
             speed_known = False
             if dt == 1:
                 for ppos, pfac, pspeed, pknown, _ in raw_prev:
-                    if pknown:
-                        est_speed = pspeed
-                        speed_known = True
                     if self._same_ball_corridor(ppos, pfac, vb.pos, vb.facing):
+                        if pknown:
+                            est_speed = pspeed
+                            speed_known = True
                         if pfac == vb.facing:
                             dx = vb.pos[0] - ppos[0]
                             dy = vb.pos[1] - ppos[1]
                             fx, fy = dir_vec(pfac, self.y_up_sign)
                             proj = dx * fx + dy * fy
-                            if 2 <= proj <= 10:
+                            if 2 <= proj <= 12:
                                 est_speed = proj
                                 speed_known = True
                         else:
-                            # Test likely PDF speed=4 vs server speed=6 when bouncing in corridor
-                            for cand_sp in (4, 6):
+                            # Test likely server speed=6 vs speed=4 (and prior speed) when bouncing in corridor
+                            for cand_sp in (6, 4, pspeed):
                                 adv_p, adv_f = self._advance_ball_pos(ppos, pfac, cand_sp)
                                 if adv_p == vb.pos and adv_f == vb.facing:
                                     est_speed = cand_sp

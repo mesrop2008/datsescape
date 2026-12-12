@@ -123,21 +123,28 @@ def assign_surround_volley(
     n_pack_fighters: int = 5,
     used_boost_count: int = 0,
     max_boosts_per_turn: int = 2,
+    ready_pos_to_id: Optional[dict[Coord, str]] = None,
+    n_alive_mice: int = 5,
 ) -> list[DashCandidate]:
-    """Select at most 1 best dasher per surround slot (back/side_1/side_2/front) with pessimistic armor math.
+    """Select at most 1 best dasher per surround slot (back/side_1/side_2/front) with strict lethality.
 
-    Enforces stop_cell uniqueness so two allies never collide in Phase 4, and picks a minimal
-    sufficient lethal subset when a kill is achievable so spare wolves can execute a second enemy.
+    Enforces Phase 4 stop_cell uniqueness & stationary-ally non-collision, picks a minimal
+    sufficient lethal subset (no overkill, no non-lethal bursts/suicides), and prefers opposite
+    sides on 2-mouse kills so Phase 3 enemy turns preserve >= 60 total damage.
     """
+    ready_pos_map = ready_pos_to_id or {}
     slot_best: dict[str, DashCandidate] = {}
     for dc in dash_candidates:
         if dc.mouse.id in assigned_mouse_ids or dc.stop_cell in reserved_stop_cells:
             continue
-        if dc.use_boost and used_boost_count >= max_boosts_per_turn:
+        if dc.use_boost and (used_boost_count >= max_boosts_per_turn or dc.mouse.pocket.cheese < 2):
             continue
+        occ_id = ready_pos_map.get(dc.stop_cell)
+        occ_pen = 1 if (occ_id is not None and occ_id != dc.mouse.id and occ_id not in assigned_mouse_ids) else 0
         slot = dc.side_slot
         cur = slot_best.get(slot)
         key = (
+            occ_pen,
             1 if dc.use_boost else 0,
             0 if dc.mouse.hp > 45 else 1,
             len(dc.path),
@@ -147,7 +154,10 @@ def assign_surround_volley(
         if cur is None:
             slot_best[slot] = dc
         else:
+            cur_occ = ready_pos_map.get(cur.stop_cell)
+            cur_occ_pen = 1 if (cur_occ is not None and cur_occ != cur.mouse.id and cur_occ not in assigned_mouse_ids) else 0
             cur_key = (
+                cur_occ_pen,
                 1 if cur.use_boost else 0,
                 0 if cur.mouse.hp > 45 else 1,
                 len(cur.path),
@@ -175,7 +185,16 @@ def assign_surround_volley(
             return sum(x.damage for x in subset)
         return sum(x.damage for x in subset) - min(x.damage for x in subset)
 
-    # Filter out wolves that would dive recklessly if non-lethal
+    def _worst_turn_dmg(subset: tuple[DashCandidate, ...]) -> int:
+        worst = 10**9
+        for cand_f in ("up", "down", "left", "right"):
+            dmgs = [_strike_damage_facings(x.mouse.facing, cand_f) for x in subset]
+            tot = sum(dmgs) - max(dmgs) if has_armor else sum(dmgs)
+            if tot < worst:
+                worst = tot
+        return worst
+
+    # Filter out wolves that would dive recklessly
     def _near_ready_at_stop(dc: DashCandidate) -> int:
         sx, sy = dc.stop_cell
         return sum(
@@ -184,7 +203,7 @@ def assign_surround_volley(
             if oe.id != enemy.id and abs(oe.pos[0] - sx) + abs(oe.pos[1] - sy) <= 7
         )
 
-    # Search exact minimal sufficient lethal subset across <= 4 slot winners (at most 15 subsets!)
+    # Search exact minimal sufficient lethal subset across <= 4 slot winners (stop adding once >= enemy.hp!)
     req_beat = (
         max(enemy.hp, third_party_max_dmg + 1) if third_party_ready > 0 else enemy.hp
     )
@@ -196,20 +215,56 @@ def assign_surround_volley(
         for comb in itertools.combinations(winners, size):
             if sum(1 for x in comb if x.use_boost) + used_boost_count > max_boosts_per_turn:
                 continue
-            p_dmg = _pessimistic_dmg(comb)
-            o_dmg = _optimistic_dmg(comb)
-            if p_dmg < enemy.hp:
-                continue
-            # Avoid fragile suicide dive if >= 2 adjacent enemies can counter-dash
+            dashing_after = assigned_mouse_ids | {x.mouse.id for x in comb}
             if any(
-                _near_ready_at_stop(x) >= 2 and x.mouse.equipment.armor == 0 and x.mouse.hp <= 55
+                (occ_id := ready_pos_map.get(x.stop_cell)) is not None
+                and occ_id != x.mouse.id
+                and occ_id not in dashing_after
                 for x in comb
             ):
                 continue
+            p_dmg = _pessimistic_dmg(comb)
+            o_dmg = _optimistic_dmg(comb)
+            if has_armor:
+                # Strict pessimistic kill preferred; allow ordered-breaker kill when >= 3 sides break 1-hit armor
+                if o_dmg < enemy.hp or (p_dmg < enemy.hp and size < 3):
+                    continue
+            elif p_dmg < enemy.hp:
+                continue
+
+            # Avoid suicidal fragile dives into nearby ready enemies (especially when <= 2 alive mice remain)
+            if any(
+                (
+                    _near_ready_at_stop(x) >= 2
+                    or (n_alive_mice <= 2 and _near_ready_at_stop(x) >= 1 and enemy.hp > 20)
+                )
+                and x.mouse.equipment.armor == 0
+                and x.mouse.hp <= 55
+                for x in comb
+            ):
+                continue
+
+            arm_miss = 0 if p_dmg >= enemy.hp else 1
+            w_turn = _worst_turn_dmg(comb) if size == 2 else p_dmg
+            turn_safe = 0 if w_turn >= enemy.hp else 1
+            slots_set = {x.side_slot for x in comb}
+            opposite_pair = (
+                0 if (size == 2 and slots_set in ({"back", "front"}, {"side_1", "side_2"})) else 1
+            )
+            occ_stops = sum(
+                1
+                for x in comb
+                if (oid := ready_pos_map.get(x.stop_cell)) is not None and oid != x.mouse.id
+            )
             beats_third = 0 if p_dmg >= req_beat else 1
             rank = (
-                beats_third,
+                arm_miss,
                 len(comb),
+                turn_safe if size == 2 else 0,
+                opposite_pair if size == 2 else 0,
+                -w_turn if size == 2 else 0,
+                occ_stops,
+                beats_third,
                 sum(1 for x in comb if x.use_boost),
                 sum(other_cnt.get(x.mouse.id, 0) for x in comb),
                 sum(len(x.path) for x in comb),
@@ -218,64 +273,11 @@ def assign_surround_volley(
             if best_lethal_rank is None or rank < best_lethal_rank:
                 best_lethal_rank = rank
                 best_lethal = comb
+        if best_lethal is not None and (not has_armor or best_lethal_rank[0] == 0):
+            break
 
     if best_lethal is not None:
         return list(best_lethal)
-
-    # If armor > 0 and optimistic kills (e.g., 4-side burst vs 100 HP) OR high multi-side surround burst (>= 60 pessimistic),
-    # allow strong surround burst without wasting small 2-mouse pokes on healthy armored targets or 20-30 HP suicides!
-    best_burst: Optional[tuple[DashCandidate, ...]] = None
-    best_burst_rank: Optional[tuple] = None
-    for size in range(2, k_max + 1):
-        for comb in itertools.combinations(winners, size):
-            if sum(1 for x in comb if x.use_boost) + used_boost_count > max_boosts_per_turn:
-                continue
-            if any(x.mouse.hp <= 40 and x.mouse.equipment.armor == 0 for x in comb):
-                continue
-            if nearby_ready_enemies >= max(2, len(comb) + max(0, n_pack_fighters - len(comb))):
-                continue
-            if any(
-                _near_ready_at_stop(x) >= 2 and x.mouse.equipment.armor == 0 and x.mouse.hp <= 55
-                for x in comb
-            ):
-                continue
-            p_dmg = _pessimistic_dmg(comb)
-            o_dmg = _optimistic_dmg(comb)
-            min_burst = (
-                50
-                if (enemy.dashCooldown > 0 and enemy.hp - p_dmg <= 50 and nearby_ready_enemies == 0 and not has_armor)
-                else 60
-            )
-            if p_dmg < min_burst:
-                continue
-            if enemy.dashCooldown == 0 and enemy.hp - p_dmg > 40 and o_dmg < enemy.hp:
-                continue
-            rank = (
-                0 if o_dmg >= enemy.hp else 1,
-                -p_dmg,
-                sum(1 for x in comb if x.use_boost),
-                len(comb),
-                sum(len(x.path) for x in comb),
-            )
-            if best_burst_rank is None or rank < best_burst_rank:
-                best_burst_rank = rank
-                best_burst = comb
-
-    if best_burst is not None:
-        return list(best_burst)
-
-    # Priority 2: Safe solo 50-HP backstab harass ONLY when isolated and enemy cannot counter-kill
-    back_cand = slot_best.get("back")
-    if (
-        back_cand is not None
-        and back_cand.damage == 50
-        and not has_armor
-        and nearby_ready_enemies == 0
-        and _near_ready_at_stop(back_cand) == 0
-        and back_cand.mouse.hp >= 65
-        and (enemy.dashCooldown > 0 or (enemy.pocket.cheese == 0 and n_pack_fighters >= 2))
-    ):
-        return [back_cand]
 
     return []
 
@@ -393,6 +395,9 @@ class BotStrategy:
         self._wave_losses: int = 0
         self._prev_alive_count: int = 0
         self._prev_lethal_dashes: list[tuple[str, Coord, int, int]] = []  # (enemy_id, pos, hp, our_dmg)
+        self.pack_center_history: deque[tuple[int, Coord]] = deque(maxlen=12)
+        self.forced_march_until_turn: int = -1
+        self._crippled_turns: int = 0
 
     def _reset_round_strategy(self) -> None:
         self.mouse_states.clear()
@@ -408,6 +413,9 @@ class BotStrategy:
         self._wave_losses = 0
         self._prev_alive_count = 0
         self._prev_lethal_dashes.clear()
+        self.pack_center_history.clear()
+        self.forced_march_until_turn = -1
+        self._crippled_turns = 0
 
     def _reset_wave_strategy(self) -> None:
         """Reset all wave-level targets and pack direction upon a new wave spawn."""
@@ -421,6 +429,9 @@ class BotStrategy:
         self.secondary_target_id = None
         self.wave_initial_count = 0
         self._wave_losses = 0
+        self.pack_center_history.clear()
+        self.forced_march_until_turn = -1
+        self._crippled_turns = 0
 
     def _update_score_estimate(self, state: PlayerResponse) -> None:
         if self._prev_lethal_dashes:
@@ -439,6 +450,10 @@ class BotStrategy:
             self.estimated_score = max(0, self.estimated_score - penalty)
             self._wave_losses = 0
         self._prev_alive_count = cur_alive
+        if 1 <= cur_alive <= 2 and all(m.hp <= 30 and m.pocket.cheese == 0 for m in state.mice):
+            self._crippled_turns += 1
+        else:
+            self._crippled_turns = 0
 
     def _mouse_on_ring_corridor(
         self, mouse: Mouse, center: Optional[Coord], ring_r: Optional[float]
@@ -557,10 +572,29 @@ class BotStrategy:
         if center is None or ring_r is None:
             if self.pack_dir == 0:
                 self.pack_dir = 1
+            self.pack_center_history.append((state.turnNo, pack_center))
             return pack_center, 0.0, {m.id: 0.0 for m in state.mice}
 
         cx, cy = center
         theta_pack = math.atan2(pack_center[1] - cy, pack_center[0] - cx)
+
+        # Anti-stall detection: if pack_center progressed < 15 cells along the ring over 6-8 turns, force 6-turn march
+        on_ring_now = any(self._mouse_on_ring_corridor(m, center, ring_r) for m in state.mice)
+        if on_ring_now:
+            if state.turnNo > self.forced_march_until_turn and self.world.expedition_age(state.turnNo) >= 6:
+                ref_old: Optional[Coord] = None
+                for t_old, p_old in self.pack_center_history:
+                    dt_hist = state.turnNo - t_old
+                    if 6 <= dt_hist <= 8:
+                        ref_old = p_old
+                        break
+                if ref_old is not None:
+                    theta_old = math.atan2(ref_old[1] - cy, ref_old[0] - cx)
+                    ring_disp = abs(_wrap_angle(theta_pack - theta_old)) * ring_r
+                    if ring_disp < 15.0:
+                        self.forced_march_until_turn = state.turnNo + 6
+                        self.pack_center_history.clear()
+            self.pack_center_history.append((state.turnNo, pack_center))
 
         if self.pack_dir == 0:
             if ring_enemies:
@@ -602,12 +636,13 @@ class BotStrategy:
                     behind_healthy_ready += 1
 
         cooldown_ok = (state.turnNo - self.last_dir_flip_turn) >= 6
+        forced_early = (self.forced_march_until_turn - state.turnNo) >= 3
         outnumbered_ahead = (
             ahead_killable == 0
             and ahead_healthy_ready >= max(3, fighting_ready + 2)
             and behind_healthy_ready < ahead_healthy_ready
         )
-        blocked_patrol = self.pack_stall_turns >= 4 and not ring_enemies
+        blocked_patrol = (not forced_early) and self.pack_stall_turns >= 4 and not ring_enemies
         if cooldown_ok and (outnumbered_ahead or blocked_patrol):
             self.pack_dir = -self.pack_dir
             self.last_dir_flip_turn = state.turnNo
@@ -628,23 +663,25 @@ class BotStrategy:
         turns_left: int,
         instant_kill_available: bool,
     ) -> bool:
-        """Anti-wipe strict recall: disabled by default unless 1 doomed crippled mouse is stuck far from fights."""
-        if not state.mice or turns_left < 50 or instant_kill_available:
+        """Recall when <= 2 crippled mice (hp <= 30, cheese == 0), no kill chance, > 40 turns left, score <= 50."""
+        if not state.mice or turns_left <= 40 or instant_kill_available:
             return False
-        if len(state.mice) >= 2:
+        if self.estimated_score > 60 or self.estimated_score > 50:
             return False
-        # len == 1: recall ONLY when hp <= 30, no cheese, far from fights (no enemy <= 16),
-        # and either stuck OR round score is still ~0 so wipe penalty ceil(S * 0.005 * L) == 0.
-        solo = state.mice[0]
-        if solo.hp > 30 or solo.pocket.cheese > 0:
+        if len(state.mice) > 2:
             return False
-        if any(manhattan(solo.pos, e.pos) <= 16 for e in state.enemy):
+        if any(m.hp > 30 or m.pocket.cheese > 0 for m in state.mice):
             return False
-        if self.estimated_score > 1 and not self.world.is_stagnating(solo.id):
+        if any(
+            e.immunityTurns == 0
+            and e.hp <= 30
+            and any(manhattan(m.pos, e.pos) <= 12 for m in state.mice)
+            for e in state.enemy
+        ):
             return False
-        if self.world.is_stagnating(solo.id):
+        if self._crippled_turns >= 2:
             return True
-        return self.estimated_score <= 1 and self.world.expedition_age(state.turnNo) >= 5
+        return self.world.is_stagnating(state.mice[0].id)
 
     def _enemy_dash_threats_on_mouse(
         self,
@@ -705,42 +742,157 @@ class BotStrategy:
                 threats.append(e)
         return threats
 
+    def _evaluate_defensive_save(
+        self,
+        mouse: Mouse,
+        enemies: list[EnemyMouse],
+        dash_blocked_no_spawn: set[Coord],
+        threats: Optional[list[EnemyMouse]] = None,
+    ) -> tuple[Optional[str], int, int, list[EnemyMouse]]:
+        """Evaluate visible cd==0 dash threats and find a surviving Phase 3 facing turn.
+
+        Returns (save_facing, cur_eff_dmg, best_eff_dmg, threats).
+        Applies to EVERY non-volley mouse regardless of dashCooldown or cheese count.
+        """
+        if mouse.immunityTurns > 0:
+            return None, 0, 0, []
+
+        active_threats = (
+            threats
+            if threats is not None
+            else self._enemy_dash_threats_on_mouse(mouse, enemies, dash_blocked_no_spawn)
+        )
+        if not active_threats:
+            return None, 0, 0, []
+
+        def _eff_damage(fac: str) -> int:
+            dmgs = [_strike_damage_facings(e.facing, fac) for e in active_threats]
+            if mouse.equipment.armor > 0:
+                return sum(dmgs) - min(dmgs) if len(dmgs) > 1 else 0
+            return sum(dmgs)
+
+        cur_eff_dmg = _eff_damage(mouse.facing)
+        severe = cur_eff_dmg >= mouse.hp or (mouse.hp <= 70 and cur_eff_dmg >= 50)
+        if not severe:
+            return None, cur_eff_dmg, cur_eff_dmg, active_threats
+
+        primary_attacker = max(
+            active_threats,
+            key=lambda e: (_strike_damage_facings(e.facing, mouse.facing), -manhattan(e.pos, mouse.pos)),
+        )
+        toward_primary = _best_toward_dir(mouse.pos, primary_attacker.pos, self.world.y_up_sign)
+
+        best_f: Optional[str] = None
+        best_dmg = cur_eff_dmg
+        for cand_f in ("up", "down", "left", "right"):
+            if cand_f == mouse.facing:
+                continue
+            new_dmg = _eff_damage(cand_f)
+            if new_dmg < best_dmg or (
+                new_dmg == best_dmg and best_f is not None and cand_f == toward_primary
+            ):
+                best_dmg = new_dmg
+                best_f = cand_f
+
+        if best_f is not None and best_dmg < cur_eff_dmg and best_dmg < mouse.hp:
+            return best_f, cur_eff_dmg, best_dmg, active_threats
+        return None, cur_eff_dmg, best_dmg, active_threats
+
     def _check_defensive_facing_save(
         self,
         mouse: Mouse,
         enemies: list[EnemyMouse],
         dash_blocked_no_spawn: set[Coord],
     ) -> Optional[str]:
-        """In Phase 3, if cheese == 0 and dashCooldown > 0 and turning reduces lethal 50->20 HP saving life, turn."""
-        if (
-            mouse.pocket.cheese > 0
-            or mouse.dashCooldown == 0
-            or mouse.immunityTurns > 0
-            or mouse.equipment.armor > 0
-        ):
+        """Return Phase 3 defensive facing turn if enemy dash threat is lethal or >= 50 on <= 70 HP."""
+        save_f, _, _, _ = self._evaluate_defensive_save(mouse, enemies, dash_blocked_no_spawn)
+        return save_f
+
+    def _find_emergency_dodge_dash(
+        self,
+        mouse: Mouse,
+        enemies: list[EnemyMouse],
+        threats: list[EnemyMouse],
+        dash_blocked_no_spawn: set[Coord],
+        dash_blocked_with_spawn: set[Coord],
+        stationary_phase4_cells: set[Coord],
+        enemy_cells: set[Coord],
+    ) -> Optional[tuple[EnemyMouse, list[Coord], bool, int, Coord]]:
+        """Phase 4 escape dash into any legal visible enemy when turning cannot save life."""
+        if mouse.dashCooldown > 0 or mouse.pos in self.world.ball_danger_cells:
             return None
 
-        threats = self._enemy_dash_threats_on_mouse(mouse, enemies, dash_blocked_no_spawn)
-        if not threats:
-            return None
+        walkable = self.world.walkable_cells
+        ball_danger = self.world.ball_danger_cells
+        traps = self.world.known_traps
+        tps = self.world.known_teleports
+        y_sign = self.world.y_up_sign
+        allow_boost = mouse.pocket.cheese >= 2
+        m_blocked = (
+            dash_blocked_with_spawn
+            if mouse.id in self.world.left_spawn_mice
+            else dash_blocked_no_spawn
+        )
+        threat_ids = {t.id for t in threats}
 
-        cur_dmg = sum(_strike_damage_facings(e.facing, mouse.facing) for e in threats)
-        if cur_dmg < mouse.hp:
-            return None
+        best_rank: Optional[tuple] = None
+        best_res: Optional[tuple[EnemyMouse, list[Coord], bool, int, Coord]] = None
 
-        best_f: Optional[str] = None
-        best_dmg = cur_dmg
-        for cand_f in ("up", "down", "left", "right"):
-            if cand_f == mouse.facing:
+        for enemy in enemies:
+            if enemy.immunityTurns > 0 or mouse.id not in enemy.seenBy:
                 continue
-            new_dmg = sum(_strike_damage_facings(e.facing, cand_f) for e in threats)
-            if new_dmg < best_dmg:
-                best_dmg = new_dmg
-                best_f = cand_f
+            max_reach = (mouse.boosted_dash_range if allow_boost else mouse.dash_range) + 1
+            if abs(mouse.pos[0] - enemy.pos[0]) + abs(mouse.pos[1] - enemy.pos[1]) > max_reach:
+                continue
+            res = plan_legal_dash(
+                mouse=mouse,
+                enemy=enemy,
+                known_cells=walkable,
+                blocked_cells=m_blocked,
+                allow_boost=allow_boost,
+                y_up_sign=y_sign,
+            )
+            if res is None:
+                continue
+            dp, use_boost, dmg, stop_cell = res
+            if stop_cell == mouse.pos:
+                continue
+            if (
+                stop_cell in stationary_phase4_cells
+                or stop_cell in enemy_cells
+                or stop_cell in ball_danger
+                or stop_cell in traps
+                or stop_cell in tps
+                or (
+                    self.world.is_forbidden_labyrinth(stop_cell)
+                    and not self.world.is_forbidden_labyrinth(mouse.pos)
+                )
+            ):
+                continue
 
-        if best_f is not None and best_dmg < mouse.hp:
-            return best_f
-        return None
+            other_threats = sum(
+                1
+                for oe in enemies
+                if oe.id != enemy.id
+                and oe.dashCooldown == 0
+                and oe.immunityTurns == 0
+                and manhattan(oe.pos, stop_cell) <= (10 if oe.equipment.boots > 0 else 8)
+            )
+            in_existing_threat_line = 1 if enemy.id in threat_ids else 0
+            kills_target = 0 if (enemy.equipment.armor == 0 and dmg >= enemy.hp) else 1
+            rank = (
+                other_threats,
+                kills_target,
+                in_existing_threat_line,
+                1 if use_boost else 0,
+                -dmg,
+                len(dp),
+            )
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_res = (enemy, dp, use_boost, dmg, stop_cell)
+
+        return best_res
 
     def _score_and_plan_focus_fire(
         self,
@@ -754,6 +906,7 @@ class BotStrategy:
         enemy_cells: set[Coord],
         center: Optional[Coord],
         ring_r: Optional[float],
+        forced_march_active: bool = False,
     ) -> tuple[list[FocusTargetPlan], dict[str, DashCandidate]]:
         """Evaluate every visible ring enemy against current enemy.position and allocate synchronized Focus Fire."""
         self.primary_target_id = None
@@ -768,6 +921,17 @@ class BotStrategy:
         tps = self.world.known_teleports
         y_sign = self.world.y_up_sign
         n_pack_fighters = max(1, sum(1 for m in state.mice if m.hp > 30))
+        n_alive_mice = len(state.mice)
+        ready_id_set = {m.id for m in ready_mice}
+        ready_pos_to_id = {m.pos: m.id for m in ready_mice}
+        non_ready_ally_cells = stationary_phase4_cells | {
+            m.pos for m in state.mice if m.id not in ready_id_set
+        }
+        theta_pack = (
+            math.atan2(pack_center[1] - center[1], pack_center[0] - center[0])
+            if (center is not None and ring_r is not None)
+            else 0.0
+        )
 
         # Precompute which enemies have ready threats for O(1) stop_cell checks
         ready_threat_enemies = [
@@ -780,6 +944,11 @@ class BotStrategy:
         for enemy in ring_enemies:
             if enemy.immunityTurns >= 2:
                 continue
+            if forced_march_active and center is not None and ring_r is not None:
+                te = math.atan2(enemy.pos[1] - center[1], enemy.pos[0] - center[0])
+                arc_from_pack = _wrap_angle(te - theta_pack) * (self.pack_dir if self.pack_dir != 0 else 1) * ring_r
+                if arc_from_pack < -4.0 and manhattan(enemy.pos, pack_center) > 8:
+                    continue
 
             pred_pos = self._predict_enemy_pos_phase7(enemy)
             nearby_allies = 0
@@ -816,7 +985,8 @@ class BotStrategy:
                 for m in ready_mice:
                     if m.id not in enemy.seenBy:
                         continue
-                    allow_boost = m.pocket.cheese >= 1 and (m.hp >= 65 or m.pocket.cheese >= 2)
+                    # Reserve last 1 cheese always for emergency heal: 1 (boost only if cheese >= 2)
+                    allow_boost = m.pocket.cheese >= 2
                     max_reach = (m.boosted_dash_range if allow_boost else m.dash_range) + 1
                     if abs(m.pos[0] - epos[0]) + abs(m.pos[1] - epos[1]) > max_reach:
                         continue
@@ -824,7 +994,7 @@ class BotStrategy:
                     dmg_est = _strike_damage_facings(m.facing, enemy.facing)
                     if m.hp <= 30 and m.equipment.armor == 0:
                         one_shot = enemy.equipment.armor == 0 and dmg_est >= enemy.hp
-                        if not one_shot or enemy.dashCooldown == 0:
+                        if not one_shot or (n_alive_mice <= 2 and enemy.dashCooldown == 0 and enemy.hp > 20):
                             continue
 
                     m_blocked = (
@@ -844,9 +1014,9 @@ class BotStrategy:
                         continue
                     dp, use_boost, dmg, stop_cell = res
 
-                    # Phase 4 invariant: standing ally/enemy at stop_cell wins collision & cancels our strike!
+                    # Phase 4 invariant: stationary ally/enemy at stop_cell wins collision & cancels our strike!
                     if (
-                        stop_cell in stationary_phase4_cells
+                        stop_cell in non_ready_ally_cells
                         or stop_cell in enemy_cells
                         or stop_cell in ball_danger
                         or stop_cell in traps
@@ -891,7 +1061,10 @@ class BotStrategy:
             slot_winners: dict[str, DashCandidate] = {}
             for dc in dash_cands:
                 cur_slot = slot_winners.get(dc.side_slot)
+                occ_dc = ready_pos_to_id.get(dc.stop_cell)
+                occ_pen = 1 if (occ_dc is not None and occ_dc != dc.mouse.id) else 0
                 key_dc = (
+                    occ_pen,
                     1 if dc.use_boost else 0,
                     0 if dc.mouse.hp > 45 else 1,
                     len(dc.path),
@@ -901,7 +1074,10 @@ class BotStrategy:
                 if cur_slot is None:
                     slot_winners[dc.side_slot] = dc
                 else:
+                    occ_cur = ready_pos_to_id.get(cur_slot.stop_cell)
+                    cur_occ_pen = 1 if (occ_cur is not None and occ_cur != cur_slot.mouse.id) else 0
                     key_cur = (
+                        cur_occ_pen,
                         1 if cur_slot.use_boost else 0,
                         0 if cur_slot.mouse.hp > 45 else 1,
                         len(cur_slot.path),
@@ -943,7 +1119,9 @@ class BotStrategy:
                 elif enemy.hp <= 75:
                     score += 95.0
                 if enemy.dashCooldown > 0:
-                    score += 90.0 + min(enemy.dashCooldown, 4) * 10.0
+                    score += 240.0 + min(enemy.dashCooldown, 4) * 20.0
+                elif enemy.immunityTurns == 0 and self.world.enemy_afk_turns.get(enemy.id, 0) == 0:
+                    score -= 80.0
                 if nearby_allies == 0:
                     score += 75.0
                 elif nearby_allies == 1:
@@ -1014,12 +1192,46 @@ class BotStrategy:
                 n_pack_fighters=n_pack_fighters,
                 used_boost_count=used_boost_count,
                 max_boosts_per_turn=2,
+                ready_pos_to_id=ready_pos_to_id,
+                n_alive_mice=n_alive_mice,
             )
             for dc in chosen_for_target:
                 assigned_dashes[dc.mouse.id] = dc
                 reserved_stop_cells.add(dc.stop_cell)
                 if dc.use_boost:
                     used_boost_count += 1
+
+        # Fixpoint invariant: no assigned dash may stop on a cell still occupied by a non-dashing ally
+        all_ally_pos_to_id = {m.pos: m.id for m in state.mice}
+        while assigned_dashes:
+            changed = False
+            for mid in list(assigned_dashes):
+                dc = assigned_dashes[mid]
+                occ_id = all_ally_pos_to_id.get(dc.stop_cell)
+                if occ_id is not None and occ_id != mid and occ_id not in assigned_dashes:
+                    del assigned_dashes[mid]
+                    changed = True
+            # Re-check lethality per target after any removal so no non-lethal fragment remains
+            by_enemy: dict[str, list[DashCandidate]] = {}
+            for dc in assigned_dashes.values():
+                by_enemy.setdefault(dc.enemy.id, []).append(dc)
+            for eid, dcs in by_enemy.items():
+                target_e = dcs[0].enemy
+                has_arm = target_e.equipment.armor > 0
+                tot = sum(x.damage for x in dcs)
+                p_dmg = tot - max(x.damage for x in dcs) if has_arm else tot
+                o_dmg = tot - min(x.damage for x in dcs) if has_arm else tot
+                valid = (
+                    (o_dmg >= target_e.hp and (p_dmg >= target_e.hp or len(dcs) >= 3))
+                    if has_arm
+                    else (p_dmg >= target_e.hp)
+                )
+                if not valid:
+                    for x in dcs:
+                        assigned_dashes.pop(x.mouse.id, None)
+                    changed = True
+            if not changed:
+                break
 
         return candidates, assigned_dashes
 
@@ -1032,11 +1244,12 @@ class BotStrategy:
             budget_sec = min(0.42, max(0.18, state.nextTurnIn * 0.35))
         deadline = t_start + budget_sec
 
+        prev_alive_before = self._prev_alive_count
         if state.roundId != self.world.round_id:
             self._reset_round_strategy()
         self.world.update(state)
 
-        if self.world.wave_respawned_this_turn:
+        if self.world.wave_respawned_this_turn or (prev_alive_before == 0 and len(state.mice) > 0):
             self._reset_wave_strategy()
 
         self._update_score_estimate(state)
@@ -1061,6 +1274,7 @@ class BotStrategy:
         pack_center, pack_spread, arc_offsets = self._update_pack_direction_and_cohesion(
             state, ring_enemies, center, ring_r
         )
+        forced_march_active = state.turnNo <= self.forced_march_until_turn
 
         # Shared static blocked sets (computed ONCE per turn to avoid copying thousands of wall coords)
         sample_mouse = state.mice[0]
@@ -1130,6 +1344,7 @@ class BotStrategy:
             enemy_cells=enemy_cells,
             center=center,
             ring_r=ring_r,
+            forced_march_active=forced_march_active,
         )
         instant_kill_available = any(p.guaranteed_kill for p in focus_plans)
 
@@ -1170,14 +1385,27 @@ class BotStrategy:
                 doomed_enemy_ids.add(p.enemy.id)
         live_focus_plans = [p for p in focus_plans if p.enemy.id not in doomed_enemy_ids]
 
-        # Phase 3 Step B: Defensive facing turn if cheese == 0, dashCooldown > 0, and turning saves life (50->20 HP)
+        # Phase 3 Step B & Rescue Priority: for every mouse NOT in a lethal volley, evaluate cd==0 dash threats:
+        # 1) heal: 1 if hp <= 50 and cheese >= 1; 2) surviving facing turn; 3) emergency dodge dash if cd == 0.
+        non_volley_positions = {m.pos for m in state.mice if m.id not in commands}
         remaining_mice: list[Mouse] = []
         for mouse in state.mice:
             if mouse.id in commands:
                 continue
-            save_facing = self._check_defensive_facing_save(
+            save_facing, cur_eff_dmg, best_eff_dmg, threats = self._evaluate_defensive_save(
                 mouse, state.enemy, dash_blocked_no_spawn
             )
+            severe_threat = bool(threats) and (
+                cur_eff_dmg >= mouse.hp or (mouse.hp <= 70 and cur_eff_dmg >= 50)
+            )
+            if severe_threat and mouse.hp <= 50 and mouse.pocket.cheese >= 1 and mouse.pos not in self.world.ball_danger_cells:
+                self.mouse_states[mouse.id] = MouseRole.SUPPORT_BACKLINE
+                commands[mouse.id] = CommandMouse(id=mouse.id, heal=1)
+                stationary_ally_cells.add(mouse.pos)
+                reserved_end_cells.add(mouse.pos)
+                for step_idx in range(1, 8):
+                    reserved_steps.add((step_idx, mouse.pos))
+                continue
             if save_facing is not None:
                 self.mouse_states[mouse.id] = MouseRole.SUPPORT_BACKLINE
                 commands[mouse.id] = CommandMouse(id=mouse.id, facing=save_facing)
@@ -1186,6 +1414,35 @@ class BotStrategy:
                 for step_idx in range(1, 8):
                     reserved_steps.add((step_idx, mouse.pos))
                 continue
+            if threats and best_eff_dmg >= mouse.hp and mouse.dashCooldown == 0:
+                dodge_occupied = stationary_ally_cells | (non_volley_positions - {mouse.pos})
+                dodge_res = self._find_emergency_dodge_dash(
+                    mouse=mouse,
+                    enemies=state.enemy,
+                    threats=threats,
+                    dash_blocked_no_spawn=dash_blocked_no_spawn,
+                    dash_blocked_with_spawn=dash_blocked_with_spawn,
+                    stationary_phase4_cells=dodge_occupied,
+                    enemy_cells=enemy_cells,
+                )
+                if dodge_res is not None:
+                    d_enemy, dp, use_boost, dmg, stop_c = dodge_res
+                    self.mouse_states[mouse.id] = MouseRole.SUPPORT_BACKLINE
+                    commands[mouse.id] = CommandMouse(
+                        id=mouse.id,
+                        target=d_enemy.id,
+                        path=[[p[0], p[1]] for p in dp],
+                        boost=True if use_boost else None,
+                    )
+                    non_volley_positions.discard(mouse.pos)
+                    stationary_ally_cells.add(stop_c)
+                    reserved_end_cells.add(stop_c)
+                    for step_idx in range(1, 8):
+                        cell = dp[step_idx - 1] if step_idx - 1 < len(dp) else stop_c
+                        reserved_steps.add((step_idx, cell))
+                    if d_enemy.equipment.armor == 0 and dmg >= d_enemy.hp:
+                        self._prev_lethal_dashes.append((d_enemy.id, d_enemy.pos, d_enemy.hp, dmg))
+                    continue
             remaining_mice.append(mouse)
 
         # Compute Compass Formation lane assignments & ENCIRCLE pincer assignments once per turn
@@ -1265,6 +1522,8 @@ class BotStrategy:
                     compass_lane=compass_lanes.get(mouse.id, "CENTER"),
                     flanker_counts=flanker_counts,
                     ring_enemies=ring_enemies,
+                    doomed_enemy_ids=doomed_enemy_ids,
+                    forced_march_active=forced_march_active,
                     pack_center=pack_center,
                     pack_spread=pack_spread,
                     arc_offset=arc_offsets.get(mouse.id, 0.0),
@@ -1352,7 +1611,7 @@ class BotStrategy:
 
         self.world.record_sent_commands(planned_paths, state.turnNo)
 
-        # Put lower-damage armor-breakers slightly earlier in output array while preserving all mice
+        # Put lower-damage armor-breakers first; also order vacating dashers before dashers using their start cell
         def _cmd_order_key(m: Mouse) -> tuple[int, int, str]:
             dc = assigned_dashes.get(m.id)
             if dc is not None and dc.enemy.equipment.armor > 0:
@@ -1363,6 +1622,23 @@ class BotStrategy:
             (m for m in state.mice if m.id in commands),
             key=_cmd_order_key,
         )
+        pos_to_mid = {m.pos: m.id for m in ordered_mice if commands[m.id].target is not None}
+        for _ in range(len(ordered_mice)):
+            moved_swap = False
+            idx_map = {m.id: i for i, m in enumerate(ordered_mice)}
+            for mid, cmd_m in commands.items():
+                if cmd_m.target is not None and cmd_m.path and len(cmd_m.path) >= 2:
+                    stop_c = (cmd_m.path[-2][0], cmd_m.path[-2][1])
+                    dep_id = pos_to_mid.get(stop_c)
+                    if dep_id is not None and dep_id != mid and idx_map[dep_id] > idx_map[mid]:
+                        i_a, i_b = idx_map[mid], idx_map[dep_id]
+                        dc_a = assigned_dashes.get(mid)
+                        if dc_a is None or dc_a.enemy.equipment.armor == 0:
+                            ordered_mice[i_a], ordered_mice[i_b] = ordered_mice[i_b], ordered_mice[i_a]
+                            moved_swap = True
+                            break
+            if not moved_swap:
+                break
         return CommandPlayer(
             roundId=state.roundId,
             turnNo=state.turnNo,
@@ -1387,9 +1663,44 @@ class BotStrategy:
         reserved_steps: set[tuple[int, Coord]],
         center: Optional[Coord],
         ring_r: Optional[float],
+        doomed_enemy_ids: Optional[set[str]] = None,
+        forced_march_active: bool = False,
     ) -> tuple[list[Coord], Optional[str]]:
         mouse_forbidden = self.world.is_forbidden_labyrinth(mouse.pos)
         unv_cost = _unverified_step_cost(mouse)
+        doomed_ids = doomed_enemy_ids or set()
+        vuln_dists = [manhattan(mouse.pos, e.pos) for e in state.enemy if e.immunityTurns == 0]
+        min_vuln_dist = min(vuln_dists) if vuln_dists else 999
+        far_from_vuln = min_vuln_dist > 14
+
+        # 1-turn-ahead kiting ranges for wounded (hp <= 50) or cooldown (dashCooldown > 0) mice vs cd <= 1 enemies
+        needs_kite = mouse.hp <= 50 or mouse.dashCooldown > 0
+        kite_danger_ranges: list[tuple[Coord, int]] = []
+        kite_enemy_objs: list[EnemyMouse] = []
+        if needs_kite:
+            cd1_all = [
+                e for e in state.enemy if e.id not in doomed_ids and e.immunityTurns == 0 and e.dashCooldown <= 1
+            ]
+            for e in cd1_all:
+                e_range = 10 if e.equipment.boots > 0 else 8
+                # Exception: guaranteed next-turn solo finish when healthy (> 50 HP), cd==1, enemy <= 50 HP on cd>=1
+                can_finish_solo = (
+                    mouse.hp > 50
+                    and mouse.dashCooldown == 1
+                    and e.hp <= 50
+                    and (e.dashCooldown >= 1 or e.hp <= 20)
+                    and sum(
+                        1
+                        for oe in cd1_all
+                        if oe.id != e.id
+                        and manhattan(mouse.pos, oe.pos) <= (10 if oe.equipment.boots > 0 else 8) + 2
+                    )
+                    == 0
+                )
+                if can_finish_solo:
+                    continue
+                kite_danger_ranges.append((e.pos, e_range))
+                kite_enemy_objs.append(e)
 
         scan_walkable = (
             self.world.get_ring_walkable_cells()
@@ -1411,16 +1722,21 @@ class BotStrategy:
             reserved_ends=reserved_end_cells,
         )
 
-        # 0. Opportunistic ring loot right in reach (<= speed steps), or exit spawn onto outer ring
-        loot_path = self._plan_ring_opportunistic_loot(
-            mouse=mouse,
-            scan=scan,
-            claimed_loot=claimed_loot,
-            reserved_end_cells=reserved_end_cells,
-            ring_enemies=ring_enemies,
-            center=center,
-            ring_r=ring_r,
-        )
+        # 0. Opportunistic outer-ring combat loot (bags/boots/armor/cheese <= 5 cells) when safe and not forced marching
+        under_kite_danger = any(manhattan(mouse.pos, ep) <= er for ep, er in kite_danger_ranges)
+        loot_path: Optional[list[Coord]] = None
+        if not forced_march_active and not under_kite_danger:
+            loot_path = self._plan_ring_opportunistic_loot(
+                mouse=mouse,
+                scan=scan,
+                claimed_loot=claimed_loot,
+                reserved_end_cells=reserved_end_cells,
+                ring_enemies=ring_enemies,
+                center=center,
+                ring_r=ring_r,
+                doomed_enemy_ids=doomed_ids,
+                kite_danger_ranges=kite_danger_ranges,
+            )
         if loot_path and len(loot_path) <= mouse.speed:
             claimed_loot.add(loot_path[-1])
             self.prev_targets[mouse.id] = loot_path[-1]
@@ -1462,22 +1778,20 @@ class BotStrategy:
                 if op:
                     return op[: mouse.speed], None
 
-        # 2. Protect severely wounded wolves (hp <= 30, armor == 0) from ready healthy threats
+        # 2. Protect wounded (hp <= 50) & cooldown (cd > 0) wolves from cd <= 1 enemies within dash range
         fragile_wolf = mouse.hp <= 30 and mouse.equipment.armor == 0
         nearby_dangerous = [
             e
-            for e in ring_enemies
-            if e.immunityTurns == 0
-            and e.dashCooldown == 0
-            and e.hp > 30
-            and manhattan(mouse.pos, e.pos) <= 9
+            for e, (_, er) in zip(kite_enemy_objs, kite_danger_ranges)
+            if manhattan(mouse.pos, e.pos) <= er
         ]
-        if fragile_wolf and nearby_dangerous:
+        if nearby_dangerous:
             self.mouse_states[mouse.id] = MouseRole.SUPPORT_BACKLINE
             retreat_path = self._plan_support_kite(
                 mouse=mouse,
                 scan=scan,
                 dangerous_enemies=nearby_dangerous,
+                danger_ranges=kite_danger_ranges,
                 pack_center=pack_center,
                 reserved_end_cells=reserved_end_cells,
                 center=center,
@@ -1486,14 +1800,16 @@ class BotStrategy:
             if retreat_path:
                 return retreat_path, None
 
-        # 3. Remaining close ring loot (<= speed + 2 steps)
+        # 3. Remaining close ring loot (<= 5 steps)
         if loot_path:
             claimed_loot.add(loot_path[-1])
             self.prev_targets[mouse.id] = loot_path[-1]
             return loot_path[: mouse.speed], None
 
-        # 4. Pincer ENCIRCLE -> Backstab Setup & Focus Fire Intercept (scales cleanly to 10-mouse squads)
-        if encircle_assign is not None and not fragile_wolf:
+        strayed_from_pack = len(state.mice) >= 2 and manhattan(mouse.pos, pack_center) > 11
+
+        # 4. Pincer ENCIRCLE -> Backstab Setup & Focus Fire Intercept (skip if forced march or strayed > 11 cells)
+        if encircle_assign is not None and not fragile_wolf and not forced_march_active and not strayed_from_pack:
             self.mouse_states[mouse.id] = MouseRole.FLANKER
             flanker_counts[encircle_assign.enemy.id] = (
                 flanker_counts.get(encircle_assign.enemy.id, 0) + 1
@@ -1507,13 +1823,15 @@ class BotStrategy:
                 reserved_end_cells=reserved_end_cells,
                 reserved_steps=reserved_steps,
                 unv_cost=unv_cost,
+                far_from_vuln=far_from_vuln,
+                kite_danger_ranges=kite_danger_ranges,
             )
             if enc_path:
                 return enc_path, None
             if enc_turn is not None:
                 return [], enc_turn
 
-        if focus_plans and not fragile_wolf:
+        if focus_plans and not fragile_wolf and not forced_march_active and not strayed_from_pack:
             target_plan = focus_plans[0]
             if len(focus_plans) >= 2 and flanker_counts.get(target_plan.enemy.id, 0) >= 4:
                 alt = min(
@@ -1556,6 +1874,8 @@ class BotStrategy:
                     reserved_end_cells=reserved_end_cells,
                     reserved_steps=reserved_steps,
                     unv_cost=unv_cost,
+                    far_from_vuln=far_from_vuln,
+                    kite_danger_ranges=kite_danger_ranges,
                 )
                 if aligned_path:
                     return aligned_path, None
@@ -1580,6 +1900,9 @@ class BotStrategy:
                 unv_cost=unv_cost,
                 center=center,
                 ring_r=ring_r,
+                forced_march_active=forced_march_active,
+                far_from_vuln=far_from_vuln,
+                kite_danger_ranges=kite_danger_ranges,
             ),
             None,
         )
@@ -1594,6 +1917,8 @@ class BotStrategy:
         reserved_end_cells: set[Coord],
         reserved_steps: set[tuple[int, Coord]],
         unv_cost: float,
+        far_from_vuln: bool = False,
+        kite_danger_ranges: Optional[list[tuple[Coord, int]]] = None,
     ) -> tuple[Optional[list[Coord]], Optional[str]]:
         """Position behind enemy with final step aligned to enemy.facing (50-HP setup) or turn in place."""
         enemy = plan.enemy
@@ -1603,83 +1928,89 @@ class BotStrategy:
         max_dash = mouse.dash_range
         ball_danger = self.world.ball_danger_cells
         ball_edges = self.world.ball_danger_edges
+        k_ranges = kite_danger_ranges or []
 
-        # Pass A: Search `scan` for any reachable intermediate `u` (`dist <= speed - 1`) such that
-        # stepping `u -> landing` where `landing = u + dir_vec(enemy.facing)` leaves `end_facing == enemy.facing`!
+        def _is_kite_unsafe(c: Coord) -> bool:
+            return any(manhattan(c, ep) <= er for ep, er in k_ranges)
+
+        # Pass A: Search `scan` for aligned backstab setup ONLY when close enough (<= 14) to need facing align
         best_aligned_score = -1e9
         best_aligned_path: Optional[list[Coord]] = None
 
-        for u, d in scan.dist.items():
-            if d > mouse.speed - 1:
-                continue
-            landing = (u[0] + e_fx, u[1] + e_fy)
-            if (
-                landing == aim_now
-                or landing == mouse.pos
-                or landing in blocked
-                or landing in reserved_end_cells
-                or landing not in scan_walkable
-                or landing in ball_danger
-                or (u, landing) in ball_edges
-                or self.world.is_forbidden_labyrinth(landing)
-            ):
-                continue
-            if (d + 1, landing) in reserved_steps:
-                continue
-
-            # Backstab geometry relative to both enemy.pos and predicted Phase-7 position
-            back_now = (aim_now[0] - landing[0]) * e_fx + (aim_now[1] - landing[1]) * e_fy
-            lat_now = abs((aim_now[0] - landing[0]) * e_fy - (aim_now[1] - landing[1]) * e_fx)
-            back_pred = (aim_pred[0] - landing[0]) * e_fx + (aim_pred[1] - landing[1]) * e_fy
-            lat_pred = abs((aim_pred[0] - landing[0]) * e_fy - (aim_pred[1] - landing[1]) * e_fx)
-
-            # Must remain behind or beside within dash reach (avoid overshooting ahead of target)
-            if back_now < 0 and back_pred < 0:
-                continue
-            stop_now = (aim_now[0] - e_fx, aim_now[1] - e_fy)
-            stop_pred = (aim_pred[0] - e_fx, aim_pred[1] - e_fy)
-            if (
-                manhattan(landing, stop_now) > max_dash
-                and manhattan(landing, stop_pred) > max_dash
-            ):
-                continue
-
-            sc = 120.0
-            if 1 <= back_now <= max_dash - 1 and lat_now <= 1:
-                sc += 55.0 - lat_now * 14.0 - back_now * 2.5
-            elif 1 <= back_pred <= max_dash and lat_pred <= 1:
-                sc += 42.0 - lat_pred * 12.0 - back_pred * 2.0
-            else:
-                sc -= (abs(back_pred - 2) * 3.5 + lat_pred * 9.0)
-
-            if landing in self.world.verified_safe_cells:
-                sc += 10.0
-            elif landing not in self.world.verified_safe_cells:
-                sc -= unv_cost
-            if u != mouse.pos:
-                p_u = scan.reconstruct(u)
-                if not p_u:
+        if not far_from_vuln:
+            for u, d in scan.dist.items():
+                if d > mouse.speed - 1:
                     continue
-                if landing in p_u:
-                    sc -= 12.0
-                cand_path = p_u + [landing]
-            else:
-                cand_path = [landing]
+                landing = (u[0] + e_fx, u[1] + e_fy)
+                if (
+                    landing == aim_now
+                    or landing == mouse.pos
+                    or landing in blocked
+                    or landing in reserved_end_cells
+                    or landing not in scan_walkable
+                    or landing in ball_danger
+                    or (u, landing) in ball_edges
+                    or self.world.is_forbidden_labyrinth(landing)
+                    or _is_kite_unsafe(landing)
+                ):
+                    continue
+                if (d + 1, landing) in reserved_steps:
+                    continue
 
-            sc -= scan.cost.get(u, float(d)) * 0.5
-            if sc > best_aligned_score:
-                best_aligned_score = sc
-                best_aligned_path = cand_path
+                # Backstab geometry relative to both enemy.pos and predicted Phase-7 position
+                back_now = (aim_now[0] - landing[0]) * e_fx + (aim_now[1] - landing[1]) * e_fy
+                lat_now = abs((aim_now[0] - landing[0]) * e_fy - (aim_now[1] - landing[1]) * e_fx)
+                back_pred = (aim_pred[0] - landing[0]) * e_fx + (aim_pred[1] - landing[1]) * e_fy
+                lat_pred = abs((aim_pred[0] - landing[0]) * e_fy - (aim_pred[1] - landing[1]) * e_fx)
+
+                # Must remain behind or beside within dash reach (avoid overshooting ahead of target)
+                if back_now < 0 and back_pred < 0:
+                    continue
+                stop_now = (aim_now[0] - e_fx, aim_now[1] - e_fy)
+                stop_pred = (aim_pred[0] - e_fx, aim_pred[1] - e_fy)
+                if (
+                    manhattan(landing, stop_now) > max_dash
+                    and manhattan(landing, stop_pred) > max_dash
+                ):
+                    continue
+
+                sc = 120.0
+                if 1 <= back_now <= max_dash - 1 and lat_now <= 1:
+                    sc += 55.0 - lat_now * 14.0 - back_now * 2.5
+                elif 1 <= back_pred <= max_dash and lat_pred <= 1:
+                    sc += 42.0 - lat_pred * 12.0 - back_pred * 2.0
+                else:
+                    sc -= (abs(back_pred - 2) * 3.5 + lat_pred * 9.0)
+
+                if landing in self.world.verified_safe_cells:
+                    sc += 10.0
+                elif landing not in self.world.verified_safe_cells:
+                    sc -= unv_cost
+                if u != mouse.pos:
+                    p_u = scan.reconstruct(u)
+                    if not p_u:
+                        continue
+                    if landing in p_u:
+                        sc -= 12.0
+                    cand_path = p_u + [landing]
+                else:
+                    cand_path = [landing]
+
+                sc -= scan.cost.get(u, float(d)) * 0.5
+                if sc > best_aligned_score:
+                    best_aligned_score = sc
+                    best_aligned_path = cand_path
 
         if best_aligned_path is not None:
             self.prev_targets[mouse.id] = best_aligned_path[-1]
             return best_aligned_path[: mouse.speed], None
 
-        # Pass B: Offensive in-place facing turn if already within <= 8 steps, dash ready, seenBy OK,
-        # and enemy is near/AFK so staying & turning lines up an immediate next-turn strike
+        # Pass B: Offensive in-place facing turn if already within <= 8 steps, dash ready, seenBy OK
         dist_now = manhattan(mouse.pos, aim_now)
         if (
-            mouse.dashCooldown == 0
+            not far_from_vuln
+            and not _is_kite_unsafe(mouse.pos)
+            and mouse.dashCooldown == 0
             and enemy.immunityTurns <= 1
             and mouse.id in enemy.seenBy
             and dist_now <= min(8, max_dash)
@@ -1729,6 +2060,7 @@ class BotStrategy:
                 and spot not in reserved_end_cells
                 and spot in self.world.walkable_cells
                 and not self.world.is_forbidden_labyrinth(spot)
+                and not _is_kite_unsafe(spot)
             ):
                 desired_spots.append(spot)
 
@@ -1738,8 +2070,10 @@ class BotStrategy:
             if target_spot in scan.dist:
                 p = scan.reconstruct(target_spot)
                 if p:
-                    self.prev_targets[mouse.id] = target_spot
-                    return p[: mouse.speed], None
+                    ep = p[: mouse.speed][-1]
+                    if not _is_kite_unsafe(ep) and (not far_from_vuln or len(p) >= mouse.speed):
+                        self.prev_targets[mouse.id] = target_spot
+                        return p[: mouse.speed], None
 
         goals = desired_spots[:4] if desired_spots else (
             [aim_pred] if not self.world.is_forbidden_labyrinth(aim_pred) else []
@@ -1755,15 +2089,19 @@ class BotStrategy:
                 max_expansions=500,
             )
             if cand:
-                self.prev_targets[mouse.id] = cand[-1]
-                return cand[: mouse.speed], None
+                sliced = cand[: mouse.speed]
+                if not _is_kite_unsafe(sliced[-1]) and (not far_from_vuln or len(sliced) == mouse.speed):
+                    self.prev_targets[mouse.id] = sliced[-1]
+                    return sliced, None
 
         best_c: Optional[Coord] = None
         best_sc = -1e9
         for c, d in scan.dist.items():
             if d == 0 or c in reserved_end_cells or c == aim_now or self.world.is_forbidden_labyrinth(c):
                 continue
-            sc = -manhattan(c, back_cell) * 3.0 - scan.cost.get(c, float(d)) * 0.4 + min(d, mouse.speed) * 0.5
+            if _is_kite_unsafe(c):
+                continue
+            sc = -manhattan(c, back_cell) * 3.0 - scan.cost.get(c, float(d)) * 0.4 + min(d, mouse.speed) * (6.0 if far_from_vuln else 0.5)
             if sc > best_sc:
                 best_sc = sc
                 best_c = c
@@ -1781,6 +2119,7 @@ class BotStrategy:
         ring_r: Optional[float],
     ) -> Optional[list[Coord]]:
         spawn_origin = self.world.mouse_spawn_pos.get(mouse.id, mouse.pos)
+        cur_spawn_dist = manhattan(spawn_origin, mouse.pos)
         cands = [
             c
             for c in scan.visited_order
@@ -1789,6 +2128,7 @@ class BotStrategy:
             and c not in self.world.spawn_cells
             and c not in self.world.current_wave_spawn_cells
             and not self.world.is_forbidden_labyrinth(c)
+            and manhattan(spawn_origin, c) >= cur_spawn_dist
         ]
         if not cands:
             cands = [
@@ -1797,7 +2137,7 @@ class BotStrategy:
                 if c != mouse.pos
                 and c not in reserved_end_cells
                 and not self.world.is_forbidden_labyrinth(c)
-                and manhattan(spawn_origin, c) > manhattan(spawn_origin, mouse.pos)
+                and manhattan(spawn_origin, c) > cur_spawn_dist
             ]
         if not cands:
             return None
@@ -1827,22 +2167,29 @@ class BotStrategy:
         reserved_end_cells: set[Coord],
         center: Optional[Coord],
         ring_r: Optional[float],
+        danger_ranges: Optional[list[tuple[Coord, int]]] = None,
     ) -> Optional[list[Coord]]:
         best_c: Optional[Coord] = None
         best_score = -1e9
         cx, cy = center if center is not None else mouse.pos
+        d_ranges = danger_ranges or [
+            (e.pos, 10 if e.equipment.boots > 0 else 8) for e in dangerous_enemies
+        ]
         for c, d in scan.dist.items():
             if d == 0 or d > mouse.speed or c in reserved_end_cells:
                 continue
             if self.world.is_forbidden_labyrinth(c):
                 continue
-            min_ed = min(manhattan(c, e.pos) for e in dangerous_enemies)
+            cleared = sum(1 for ep, er in d_ranges if manhattan(c, ep) > er)
+            all_clear = cleared == len(d_ranges)
+            min_ed = min(manhattan(c, ep) for ep, _ in d_ranges)
             radial_err = (
                 abs(math.hypot(c[0] - cx, c[1] - cy) - ring_r) if (center and ring_r) else 0.0
             )
             pack_d = manhattan(c, pack_center)
             sc = (
-                min(min_ed, 12) * 14.0
+                (160.0 if all_clear else cleared * 40.0)
+                + min(min_ed, 12) * 14.0
                 - pack_d * 2.5
                 - radial_err * 3.5
                 - scan.cost.get(c, float(d)) * 0.6
@@ -1864,8 +2211,12 @@ class BotStrategy:
         ring_enemies: list[EnemyMouse],
         center: Optional[Coord],
         ring_r: Optional[float],
+        doomed_enemy_ids: Optional[set[str]] = None,
+        kite_danger_ranges: Optional[list[tuple[Coord, int]]] = None,
     ) -> Optional[list[Coord]]:
-        """Pick up cheese, boots, armor (or safe bags) on the ring (<= 3 cell radial detour)."""
+        """Pick up cheese or combat bags (boots/armor) on the outer ring (<= 5 steps), stopping strictly on item cell."""
+        if self.world.is_forbidden_labyrinth(mouse.pos) or mouse.pos in self.world.ball_danger_cells:
+            return None
         fragile = mouse.hp <= 50 and mouse.equipment.cap == 0
         need_cheese = mouse.pocket.cheese < mouse.max_cheese and (
             mouse.hp < 95 or mouse.pocket.cheese <= 1
@@ -1875,24 +2226,44 @@ class BotStrategy:
         if not (need_cheese or need_boots or need_armor):
             return None
 
+        doomed_ids = doomed_enemy_ids or set()
+        k_ranges = kite_danger_ranges or []
+        max_detour = min(5, mouse.speed)
         cx, cy = center if center is not None else mouse.pos
         enemy_set = {e.pos for e in ring_enemies}
+        live_threats = [
+            (e.pos, 10 if e.equipment.boots > 0 else 8, e.dashCooldown)
+            for e in ring_enemies
+            if e.id not in doomed_ids and e.immunityTurns == 0
+        ]
+        if any(cd == 0 and manhattan(mouse.pos, ep) <= er for ep, er, cd in live_threats):
+            return None
+
         best_c: Optional[Coord] = None
         best_score = 0.0
 
         def _eval_cand(c: Coord, val: float) -> None:
             nonlocal best_c, best_score
-            if c in claimed_loot or c in reserved_end_cells or c in enemy_set:
+            if (
+                c in claimed_loot
+                or c in reserved_end_cells
+                or c in enemy_set
+                or c in self.world.ball_danger_cells
+            ):
                 return
             d = scan.dist.get(c)
-            if d is None or d == 0 or d > mouse.speed + 2:
+            if d is None or d == 0 or d > max_detour:
                 return
             if self.world.is_forbidden_labyrinth(c):
                 return
             if ring_r is not None and center is not None:
-                if abs(math.hypot(c[0] - cx, c[1] - cy) - ring_r) > 8.0:
+                if abs(math.hypot(c[0] - cx, c[1] - cy) - ring_r) > 5.0:
                     return
             if fragile and c not in self.world.verified_safe_cells:
+                return
+            if any(manhattan(c, ep) <= er for ep, er in k_ranges):
+                return
+            if any(cd == 0 and manhattan(c, ep) <= er for ep, er, cd in live_threats):
                 return
             sc = val - scan.cost.get(c, float(d)) * 2.5
             if sc > best_score:
@@ -1934,7 +2305,9 @@ class BotStrategy:
         if best_c is None:
             return None
         p = scan.reconstruct(best_c)
-        return p[: mouse.speed] if p else None
+        if not p or len(p) > mouse.speed or p[-1] != best_c:
+            return None
+        return p
 
     def _local_compass_axes(self, pos: Coord, center: Coord) -> tuple[str, str, str]:
         """Return (tangent_dir, inward_dir, outward_dir) at ring position `pos`."""
@@ -2135,6 +2508,8 @@ class BotStrategy:
         reserved_end_cells: set[Coord],
         reserved_steps: set[tuple[int, Coord]],
         unv_cost: float,
+        far_from_vuln: bool = False,
+        kite_danger_ranges: Optional[list[tuple[Coord, int]]] = None,
     ) -> tuple[Optional[list[Coord]], Optional[str]]:
         """Move onto assigned surround side <= 7 (9 boots) of stop_cell ending with needed_facing & LoS."""
         y_sign = self.world.y_up_sign
@@ -2146,60 +2521,66 @@ class BotStrategy:
         reach_cap = 9 if mouse.equipment.boots > 0 else 7
         ball_danger = self.world.ball_danger_cells
         ball_edges = self.world.ball_danger_edges
+        k_ranges = kite_danger_ranges or []
+
+        def _is_kite_unsafe(c: Coord) -> bool:
+            return any(manhattan(c, ep) <= er for ep, er in k_ranges)
 
         best_score = -1e9
         best_path: Optional[list[Coord]] = None
 
-        for u, d in scan.dist.items():
-            if d > mouse.speed - 1:
-                continue
-            landing = (u[0] + nfx, u[1] + nfy)
-            if (
-                landing == aim_now
-                or landing == pred_pos
-                or landing == mouse.pos
-                or landing in blocked
-                or landing in reserved_end_cells
-                or landing not in scan_walkable
-                or landing in ball_danger
-                or (u, landing) in ball_edges
-                or self.world.is_forbidden_labyrinth(landing)
-            ):
-                continue
-            if (d + 1, landing) in reserved_steps:
-                continue
-
-            fwd_proj = (pred_pos[0] - landing[0]) * nfx + (pred_pos[1] - landing[1]) * nfy
-            if fwd_proj < 1:
-                continue
-            dist_to_stop = manhattan(landing, stop_cell)
-            if dist_to_stop > reach_cap + 2:
-                continue
-            if not self._has_clear_los(landing, pred_pos):
-                continue
-
-            lat = abs((pred_pos[0] - landing[0]) * nfy - (pred_pos[1] - landing[1]) * nfx)
-            in_strict_reach = dist_to_stop <= reach_cap
-            sc = 180.0 if in_strict_reach else 60.0
-            sc += (35.0 if dist_to_stop <= 4 else 10.0) - dist_to_stop * 5.0 - lat * 9.0
-            if landing in self.world.verified_safe_cells:
-                sc += 10.0
-            else:
-                sc -= unv_cost
-            if u != mouse.pos:
-                p_u = scan.reconstruct(u)
-                if not p_u:
+        if not far_from_vuln:
+            for u, d in scan.dist.items():
+                if d > mouse.speed - 1:
                     continue
-                if landing in p_u:
-                    sc -= 12.0
-                cand_path = p_u + [landing]
-            else:
-                cand_path = [landing]
+                landing = (u[0] + nfx, u[1] + nfy)
+                if (
+                    landing == aim_now
+                    or landing == pred_pos
+                    or landing == mouse.pos
+                    or landing in blocked
+                    or landing in reserved_end_cells
+                    or landing not in scan_walkable
+                    or landing in ball_danger
+                    or (u, landing) in ball_edges
+                    or self.world.is_forbidden_labyrinth(landing)
+                    or _is_kite_unsafe(landing)
+                ):
+                    continue
+                if (d + 1, landing) in reserved_steps:
+                    continue
 
-            sc -= scan.cost.get(u, float(d)) * 0.45
-            if sc > best_score:
-                best_score = sc
-                best_path = cand_path
+                fwd_proj = (pred_pos[0] - landing[0]) * nfx + (pred_pos[1] - landing[1]) * nfy
+                if fwd_proj < 1:
+                    continue
+                dist_to_stop = manhattan(landing, stop_cell)
+                if dist_to_stop > reach_cap + 2:
+                    continue
+                if not self._has_clear_los(landing, pred_pos):
+                    continue
+
+                lat = abs((pred_pos[0] - landing[0]) * nfy - (pred_pos[1] - landing[1]) * nfx)
+                in_strict_reach = dist_to_stop <= reach_cap
+                sc = 180.0 if in_strict_reach else 60.0
+                sc += (35.0 if dist_to_stop <= 4 else 10.0) - dist_to_stop * 5.0 - lat * 9.0
+                if landing in self.world.verified_safe_cells:
+                    sc += 10.0
+                else:
+                    sc -= unv_cost
+                if u != mouse.pos:
+                    p_u = scan.reconstruct(u)
+                    if not p_u:
+                        continue
+                    if landing in p_u:
+                        sc -= 12.0
+                    cand_path = p_u + [landing]
+                else:
+                    cand_path = [landing]
+
+                sc -= scan.cost.get(u, float(d)) * 0.45
+                if sc > best_score:
+                    best_score = sc
+                    best_path = cand_path
 
         if best_path is not None:
             self.prev_targets[mouse.id] = best_path[-1]
@@ -2208,7 +2589,9 @@ class BotStrategy:
         # Check if ALREADY at good surround position <= reach_cap seeing pred_pos -> turn in place or hold!
         cur_fwd = (pred_pos[0] - mouse.pos[0]) * nfx + (pred_pos[1] - mouse.pos[1]) * nfy
         if (
-            cur_fwd >= 1
+            not far_from_vuln
+            and not _is_kite_unsafe(mouse.pos)
+            and cur_fwd >= 1
             and manhattan(mouse.pos, stop_cell) <= reach_cap
             and mouse.pos not in ball_danger
             and self._has_clear_los(mouse.pos, pred_pos)
@@ -2228,11 +2611,14 @@ class BotStrategy:
                 and sp not in reserved_end_cells
                 and sp in scan.dist
                 and not self.world.is_forbidden_labyrinth(sp)
+                and not _is_kite_unsafe(sp)
             ):
                 p = scan.reconstruct(sp)
                 if p:
-                    self.prev_targets[mouse.id] = sp
-                    return p[: mouse.speed], None
+                    sliced = p[: mouse.speed]
+                    if not _is_kite_unsafe(sliced[-1]) and (not far_from_vuln or len(sliced) == mouse.speed):
+                        self.prev_targets[mouse.id] = sp
+                        return sliced, None
 
         if not self.world.is_forbidden_labyrinth(stop_cell):
             cand = self._astar_ring_path(
@@ -2245,8 +2631,10 @@ class BotStrategy:
                 max_expansions=500,
             )
             if cand:
-                self.prev_targets[mouse.id] = cand[-1]
-                return cand[: mouse.speed], None
+                sliced = cand[: mouse.speed]
+                if not _is_kite_unsafe(sliced[-1]):
+                    self.prev_targets[mouse.id] = sliced[-1]
+                    return sliced, None
 
         return None, None
 
@@ -2266,8 +2654,18 @@ class BotStrategy:
         unv_cost: float,
         center: Optional[Coord],
         ring_r: Optional[float],
+        forced_march_active: bool = False,
+        far_from_vuln: bool = True,
+        kite_danger_ranges: Optional[list[tuple[Coord, int]]] = None,
     ) -> list[Coord]:
         """Keep wolves tightly grouped along outer ring R_ring in Compass Formation."""
+        k_ranges = kite_danger_ranges or []
+
+        def _kite_pen(c: Coord) -> float:
+            if any(manhattan(c, ep) <= er for ep, er in k_ranges):
+                return 600.0
+            return 0.0
+
         if center is None or ring_r is None:
             cands = [
                 c
@@ -2278,7 +2676,7 @@ class BotStrategy:
                 return []
             best = max(
                 cands,
-                key=lambda c: -manhattan(c, pack_center) * 0.8 + min(scan.dist[c], mouse.speed),
+                key=lambda c: -manhattan(c, pack_center) * 0.8 + min(scan.dist[c], mouse.speed) - _kite_pen(c),
             )
             p = scan.reconstruct(best)
             return p[: mouse.speed] if p else []
@@ -2289,12 +2687,18 @@ class BotStrategy:
 
         spread_thresh = 6.5 + 0.45 * min(10, n_active_mice)
         laggard_arc = -(2.5 + 0.25 * min(10, n_active_mice))
-        laggard_manh = 6 + min(5, n_active_mice // 2)
+        laggard_manh = 10
         vanguard_arc = 3.0 + 0.25 * min(10, n_active_mice)
 
-        is_laggard = arc_offset < laggard_arc or manhattan(mouse.pos, pack_center) > laggard_manh
+        dist_to_pack = manhattan(mouse.pos, pack_center)
+        is_strayed = n_active_mice >= 2 and dist_to_pack > laggard_manh
+        is_laggard = arc_offset < laggard_arc or is_strayed
         is_too_far_ahead = (
-            (not is_laggard) and arc_offset > vanguard_arc and pack_spread > spread_thresh
+            (not forced_march_active)
+            and (not far_from_vuln)
+            and (not is_laggard)
+            and arc_offset > vanguard_arc
+            and pack_spread > spread_thresh
         )
 
         if is_laggard:
@@ -2328,6 +2732,7 @@ class BotStrategy:
         fragile_unverified = (
             mouse.hp <= 50 and mouse.equipment.cap == 0 and bool(self.world.verified_safe_cells)
         )
+        full_stride_mode = (forced_march_active or far_from_vuln) and not is_too_far_ahead and not is_laggard
         if step_budget >= 2 and (not is_laggard or compass_lane == "CENTER"):
             y_sign = self.world.y_up_sign
             lane_dir = tangent_dir if is_laggard else desired_facing
@@ -2391,12 +2796,21 @@ class BotStrategy:
                     cand_path = [landing]
 
                 open_bonus = 5.0 if landing in self.world.active_frontiers else 0.0
+                stride_bonus = (
+                    (45.0 if len(cand_path) == step_budget else -14.0 * (step_budget - len(cand_path)))
+                    if full_stride_mode
+                    else 0.0
+                )
+                pack_pull = -manhattan(landing, pack_center) * 3.0 if is_strayed else 0.0
                 sc = (
                     prog_arc * 3.0
-                    - max(0.0, arc_c - (vanguard_arc + 2.5)) * 3.0
+                    - (0.0 if forced_march_active else max(0.0, arc_c - (vanguard_arc + 2.5)) * 3.0)
                     - radial_err * 3.5
                     + revisit_pen
                     + open_bonus
+                    + stride_bonus
+                    + pack_pull
+                    - _kite_pen(landing)
                     - scan.cost.get(u, float(d)) * 0.45
                 )
                 if sc > best_comp_sc:
@@ -2424,7 +2838,9 @@ class BotStrategy:
             arc_c = _wrap_angle(tc - theta_pack) * self.pack_dir * ring_r
             prog_arc = _wrap_angle(tc - theta_m) * self.pack_dir * ring_r
 
-            if is_laggard:
+            if is_strayed:
+                cohesion_sc = -manhattan(c, pack_center) * 4.5 + prog_arc * 1.5
+            elif is_laggard:
                 cohesion_sc = (
                     -abs(arc_c - 1.0) * 3.0 + prog_arc * 2.5 - manhattan(c, lookahead) * 1.2
                 )
@@ -2433,17 +2849,21 @@ class BotStrategy:
             else:
                 cohesion_sc = (
                     prog_arc * 3.2
-                    - max(0.0, arc_c - (vanguard_arc + 2.5)) * 3.5
+                    - (0.0 if forced_march_active else max(0.0, arc_c - (vanguard_arc + 2.5)) * 3.5)
                     - manhattan(c, lookahead) * 0.8
                 )
 
-            step_match = 5.0 if d <= step_budget else -2.0 * (d - step_budget)
+            if full_stride_mode:
+                step_match = 40.0 if d == step_budget else -14.0 * abs(d - step_budget)
+            else:
+                step_match = 5.0 if d <= step_budget else -2.0 * (d - step_budget)
             open_bonus = 6.0 if c in self.world.active_frontiers else 0.0
             sc = (
                 cohesion_sc
                 - radial_err * 3.5
                 + step_match
                 + open_bonus
+                - _kite_pen(c)
                 - scan.cost.get(c, float(d)) * 0.45
             )
             if sc > best_sc:
@@ -2616,10 +3036,24 @@ class BotStrategy:
 
         best_cell: Optional[Coord] = None
         best_score = float("inf")
+        spawn_origin = (
+            self.world.mouse_spawn_pos.get(mouse.id)
+            if mouse.id not in self.world.left_spawn_mice
+            else None
+        )
+        cur_spawn_d = manhattan(spawn_origin, mouse.pos) if spawn_origin is not None else 0
+        own_spawn_cells = self.world.spawn_cells | self.world.current_wave_spawn_cells
+        cur_in_own_spawn = mouse.pos in own_spawn_cells
+
         for dx, dy in ORTHO_DIRS:
             nxt = (mouse.pos[0] + dx, mouse.pos[1] + dy)
             if nxt in blocked or nxt in reserved_end_cells:
                 continue
+            if spawn_origin is not None:
+                if manhattan(spawn_origin, nxt) < cur_spawn_d:
+                    continue
+                if not cur_in_own_spawn and nxt in own_spawn_cells:
+                    continue
             if (mouse.pos, nxt) in self.world.ball_danger_edges or nxt in self.world.ball_danger_cells:
                 continue
             if self.world.is_forbidden_labyrinth(nxt):

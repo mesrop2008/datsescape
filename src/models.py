@@ -159,7 +159,9 @@ class CommandMouse(BaseModel):
     equip: Optional[list[str]] = None
 
     def to_payload(self) -> dict:
-        return self.model_dump(exclude_none=True)
+        data = self.model_dump(exclude_none=True)
+        data.pop("equip", None)
+        return data
 
 
 class CommandPlayer(BaseModel):

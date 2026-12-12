@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
 
 from src.client import GameApiClient, SlidingWindowRateLimiter
 from src.config import Settings
-from src.models import MousePocket, PlayerResponse
+from src.models import CommandMouse, MousePocket, PlayerResponse
 from src.pathfinding import find_dash_path
 from src.runner import BotRunner
 from src.strategy import BotStrategy, plan_legal_dash
@@ -535,7 +535,7 @@ class TestBotStrategy(unittest.TestCase):
     def test_never_emits_stationary_turn_when_safe_neighbor_exists(self) -> None:
         strategy = BotStrategy()
         cells = [[x, 10] for x in range(10, 20)] + [[16, 11], [16, 12]]
-        # Threat behind mouse, but safe passable cells (including perpendicular [16, 11]) exist -> must move, not turn!
+        # Non-immediate threat (e1 on cd=1) with safe passable cells -> must move, not turn!
         s_active = PlayerResponse.model_validate(
             {
                 "roundId": "r-no-turn",
@@ -555,7 +555,7 @@ class TestBotStrategy(unittest.TestCase):
                         "id": "e1",
                         "position": [11, 10],
                         "facing": "right",
-                        "dashCooldown": 0,
+                        "dashCooldown": 1,
                         "walked": [[10, 10], [11, 10]],
                     }
                 ],
@@ -566,6 +566,37 @@ class TestBotStrategy(unittest.TestCase):
         self.assertIsNotNone(cmd.mice[0].path)
         assert cmd.mice[0].path is not None
         self.assertGreaterEqual(len(cmd.mice[0].path), 1)
+
+        # However when e1 (dashCooldown=0) delivers lethal 50-HP Phase-4 backstab, even cd==0 mouse MUST turn in Phase 3 to survive!
+        strategy_lethal = BotStrategy()
+        s_lethal = PlayerResponse.model_validate(
+            {
+                "roundId": "r-p3-save-cd0",
+                "turnNo": 5,
+                "cells": cells,
+                "mice": [
+                    {
+                        "id": "m1",
+                        "position": [16, 10],
+                        "facing": "right",
+                        "hp": 50,
+                        "dashCooldown": 0,
+                        "pocket": {"coins": 3, "cheese": 0},
+                    }
+                ],
+                "enemy": [
+                    {
+                        "id": "e1",
+                        "position": [11, 10],
+                        "facing": "right",
+                        "dashCooldown": 0,
+                        "walked": [[10, 10], [11, 10]],
+                    }
+                ],
+            }
+        )
+        cmd_l = strategy_lethal.decide(s_lethal)
+        self.assertEqual(cmd_l.mice[0].facing, "left")
 
         # When completely boxed in on all 4 sides (3 walls + 1 enemy), wait/turn is allowed.
         strategy2 = BotStrategy()
@@ -1411,17 +1442,24 @@ class TestWolfpackStrategy(unittest.TestCase):
         dashes_on_full = [c for c in cmd.mice if c.target == "e_full"]
         # 1 attacker cleanly finishes the 30-HP wounded enemy without 5-mouse overkill
         self.assertEqual(len(dashes_on_wounded), 1)
-        # Remaining healthy wolves with distinct facings synchronously dash e_full (>= 2 synced strikes!)
-        self.assertGreaterEqual(len(dashes_on_full), 2)
+        # Only 2 attackers can reach 100-HP e_full (50 dmg < 100 HP) -> strict lethality forbids non-lethal burst!
+        self.assertEqual(len(dashes_on_full), 0)
 
-        # Ensure zero stop_cell / pre_cell collisions among synchronous dashers on the same target
-        stop_cells_full = [tuple(c.path[-2]) for c in dashes_on_full if c.path and len(c.path) >= 2]
-        self.assertEqual(len(stop_cells_full), len(set(stop_cells_full)))
-
-        # Remaining moving wolves intercept e_full (not chasing doomed e_wounded)
+        # Remaining moving wolves intercept/encircle e_full (not chasing doomed e_wounded)
         for c in cmd.mice:
             if c.target is None and c.path:
                 self.assertGreaterEqual(c.path[-1][0], 420)
+
+        # When e_full drops to 50 HP (reachable 30+20 = 50), 2 distinct wolves execute synced lethal kill with unique stop_cells
+        enemies[1]["hp"] = 50
+        s_lethal_sync = PlayerResponse.model_validate(
+            {"roundId": "r-wolf-ff2", "turnNo": 20, "size": [823, 823], "cells": cells, "mice": mice, "enemy": enemies}
+        )
+        cmd_ls = BotStrategy(explicit_center=(411, 411)).decide(s_lethal_sync)
+        dashes_sync = [c for c in cmd_ls.mice if c.target == "e_full"]
+        self.assertEqual(len(dashes_sync), 2)
+        stop_cells_full = [tuple(c.path[-2]) for c in dashes_sync if c.path and len(c.path) >= 2]
+        self.assertEqual(len(stop_cells_full), len(set(stop_cells_full)))
 
     def test_wolfpack_ignores_immunity_armor_solo_and_avoids_suicide_dash(self) -> None:
         strategy = BotStrategy(explicit_center=(411, 411))
@@ -2426,6 +2464,419 @@ class TestWolfpackStrategy(unittest.TestCase):
             f = fac_map[c.id]
             total_exec_dmg += 50 if f == "left" else (20 if f == "right" else 30)
         self.assertGreaterEqual(total_exec_dmg, 100)
+
+
+class TestWolfpackRefinements(unittest.TestCase):
+    def test_phase4_stop_cell_blocks_non_dashing_ally_and_cd_enemy(self) -> None:
+        cells = [[x, y] for x in range(415, 435) for y in range(801, 806)]
+        # m_blocker has dashCooldown=1 on (424, 803) which is stop_cell for m_dash facing right into e1 (425, 803)
+        strat = BotStrategy(explicit_center=(411, 411))
+        s = PlayerResponse.model_validate(
+            {
+                "roundId": "r-p4-ally-block",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [
+                    {"id": "m_dash", "position": [420, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+                    {"id": "m_blocker", "position": [424, 803], "facing": "right", "hp": 100, "dashCooldown": 1},
+                ],
+                "enemy": [
+                    {"id": "e1", "position": [425, 803], "facing": "right", "hp": 30, "dashCooldown": 1, "seenBy": ["m_dash", "m_blocker"]}
+                ],
+            }
+        )
+        cmd = strat.decide(s)
+        by_id = {c.id: c for c in cmd.mice}
+        self.assertIsNone(by_id["m_dash"].target)
+
+        # Enemy on stop_cell with dashCooldown > 0 also blocks dash onto its cell
+        s_eblock = PlayerResponse.model_validate(
+            {
+                "roundId": "r-p4-eblock",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [{"id": "m_dash", "position": [420, 803], "facing": "right", "hp": 100, "dashCooldown": 0}],
+                "enemy": [
+                    {"id": "e_guard", "position": [424, 803], "facing": "left", "hp": 100, "dashCooldown": 2, "seenBy": ["m_dash"]},
+                    {"id": "e_target", "position": [425, 803], "facing": "right", "hp": 20, "dashCooldown": 1, "seenBy": ["m_dash"]},
+                ],
+            }
+        )
+        cmd_eb = BotStrategy(explicit_center=(411, 411)).decide(s_eblock)
+        self.assertIsNone(cmd_eb.mice[0].target)
+
+    def test_strict_lethality_no_overkill_headon20_opposite_sides_and_cd_priority(self) -> None:
+        cells = [[x, y] for x in range(415, 435) for y in range(800, 807)]
+        # 1) 2 mice (50+30=80) into 100-HP enemy -> forbidden!
+        s_nonlethal = PlayerResponse.model_validate(
+            {
+                "roundId": "r-nonlethal",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [
+                    {"id": "m_back", "position": [417, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+                    {"id": "m_side", "position": [421, 801], "facing": "down", "hp": 100, "dashCooldown": 0},
+                ],
+                "enemy": [
+                    {"id": "e100", "position": [421, 803], "facing": "right", "hp": 100, "dashCooldown": 1, "seenBy": ["m_back", "m_side"]}
+                ],
+            }
+        )
+        cmd_nl = BotStrategy(explicit_center=(411, 411)).decide(s_nonlethal)
+        self.assertTrue(all(c.target is None for c in cmd_nl.mice))
+
+        # 2) Head-on 20 dmg vs 20 HP enemy (>= allows finishing)
+        s_head20 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-head20",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [{"id": "m1", "position": [418, 803], "facing": "right", "hp": 100, "dashCooldown": 0}],
+                "enemy": [{"id": "e20", "position": [421, 803], "facing": "left", "hp": 20, "dashCooldown": 1, "seenBy": ["m1"]}],
+            }
+        )
+        cmd_h20 = BotStrategy(explicit_center=(411, 411)).decide(s_head20)
+        self.assertEqual(cmd_h20.mice[0].target, "e20")
+
+        # 3) Anti-overkill: 3 mice reachable vs 50 HP enemy (+ nearby 3rd party) -> ONLY 1 mouse (50 dmg) dashes!
+        s_okill = PlayerResponse.model_validate(
+            {
+                "roundId": "r-no-okill",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [
+                    {"id": "m_back", "position": [417, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+                    {"id": "m_s1", "position": [421, 801], "facing": "down", "hp": 100, "dashCooldown": 0},
+                    {"id": "m_s2", "position": [421, 805], "facing": "up", "hp": 100, "dashCooldown": 0},
+                ],
+                "enemy": [
+                    {"id": "e50", "teamId": "tA", "position": [421, 803], "facing": "right", "hp": 50, "dashCooldown": 1, "seenBy": ["m_back", "m_s1", "m_s2"]},
+                    {"id": "e_third", "teamId": "tB", "position": [427, 803], "facing": "left", "hp": 100, "dashCooldown": 0, "seenBy": []},
+                ],
+            }
+        )
+        cmd_ok = BotStrategy(explicit_center=(411, 411)).decide(s_okill)
+        dashes_ok = [c for c in cmd_ok.mice if c.target == "e50"]
+        self.assertEqual(len(dashes_ok), 1)
+        self.assertEqual(dashes_ok[0].id, "m_back")
+
+        # 4) 2-mouse kill vs 60 HP prefers opposite pair (back+front: >=60 even if enemy turns) over back+side (min 50 if turns)
+        s_opp = PlayerResponse.model_validate(
+            {
+                "roundId": "r-opp",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [
+                    {"id": "m_back", "position": [417, 803], "facing": "right", "hp": 100, "dashCooldown": 0},
+                    {"id": "m_side", "position": [421, 801], "facing": "down", "hp": 100, "dashCooldown": 0},
+                    {"id": "m_front", "position": [425, 803], "facing": "left", "hp": 100, "dashCooldown": 0},
+                ],
+                "enemy": [
+                    {"id": "e60", "position": [421, 803], "facing": "right", "hp": 60, "dashCooldown": 1, "seenBy": ["m_back", "m_side", "m_front"]}
+                ],
+            }
+        )
+        cmd_opp = BotStrategy(explicit_center=(411, 411)).decide(s_opp)
+        opp_ids = {c.id for c in cmd_opp.mice if c.target == "e60"}
+        self.assertEqual(opp_ids, {"m_back", "m_front"})
+
+        # 5) Prefer target with dashCooldown > 0 over dashCooldown == 0
+        s_cd = PlayerResponse.model_validate(
+            {
+                "roundId": "r-cd-prio",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [{"id": "m1", "position": [420, 803], "facing": "right", "hp": 100, "dashCooldown": 0}],
+                "enemy": [
+                    {"id": "e_cd0", "position": [424, 802], "facing": "right", "hp": 40, "dashCooldown": 0, "seenBy": ["m1"]},
+                    {"id": "e_cd2", "position": [424, 804], "facing": "right", "hp": 45, "dashCooldown": 2, "seenBy": ["m1"]},
+                ],
+            }
+        )
+        cmd_cd = BotStrategy(explicit_center=(411, 411)).decide(s_cd)
+        self.assertEqual(cmd_cd.mice[0].target, "e_cd2")
+
+    def test_cheese_boost_reserve_and_phase3_4_rescue_priority(self) -> None:
+        cells = [[x, y] for x in range(410, 440) for y in range(801, 806)]
+        # Cheese == 1 even at hp=100 must NOT boost dash (needs 10 steps for stop_cell [424,803] from [415,803] = 9)
+        s_c1 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-c1",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [{"id": "m1", "position": [415, 803], "facing": "right", "hp": 100, "pocket": {"cheese": 1}}],
+                "enemy": [{"id": "e1", "position": [425, 803], "facing": "right", "hp": 30, "dashCooldown": 1, "seenBy": ["m1"]}],
+            }
+        )
+        cmd_c1 = BotStrategy(explicit_center=(411, 411)).decide(s_c1)
+        self.assertIsNone(cmd_c1.mice[0].boost)
+        self.assertIsNone(cmd_c1.mice[0].target)
+
+        # Cheese == 2 allows boost=True
+        s_c2 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-c2",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [{"id": "m1", "position": [415, 803], "facing": "right", "hp": 100, "pocket": {"cheese": 2}}],
+                "enemy": [{"id": "e1", "position": [425, 803], "facing": "right", "hp": 30, "dashCooldown": 1, "seenBy": ["m1"]}],
+            }
+        )
+        cmd_c2 = BotStrategy(explicit_center=(411, 411)).decide(s_c2)
+        self.assertEqual(cmd_c2.mice[0].target, "e1")
+        self.assertTrue(cmd_c2.mice[0].boost)
+
+        # Phase 3 rescue on hp=65 (<=70) under 50-HP threat with dashCooldown==0 turns facing
+        s_turn65 = PlayerResponse.model_validate(
+            {
+                "roundId": "r-p3-65",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [{"id": "m1", "position": [420, 803], "facing": "right", "hp": 65, "dashCooldown": 0}],
+                "enemy": [{"id": "e1", "position": [415, 803], "facing": "right", "hp": 100, "dashCooldown": 0}],
+            }
+        )
+        cmd_t65 = BotStrategy(explicit_center=(411, 411)).decide(s_turn65)
+        self.assertEqual(cmd_t65.mice[0].facing, "left")
+
+        # Phase 4 emergency dodge dash when turning cannot save (hp=20 vs e1 facing left) and e_escape is in range
+        s_dodge = PlayerResponse.model_validate(
+            {
+                "roundId": "r-p4-dodge",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [{"id": "m1", "position": [420, 803], "facing": "right", "hp": 20, "dashCooldown": 0}],
+                "enemy": [
+                    {"id": "e_killer", "position": [424, 803], "facing": "left", "hp": 100, "dashCooldown": 0, "seenBy": ["m1"]},
+                    {"id": "e_escape", "position": [424, 805], "facing": "right", "hp": 100, "dashCooldown": 1, "seenBy": ["m1"]},
+                ],
+            }
+        )
+        cmd_dodge = BotStrategy(explicit_center=(411, 411)).decide(s_dodge)
+        self.assertIsNotNone(cmd_dodge.mice[0].target)
+
+    def test_kite_one_turn_ahead_cd1_and_boots(self) -> None:
+        cells = [[x, 803] for x in range(410, 445)]
+        # Wounded mouse hp=45 at [425, 803] vs enemy with boots=1, dashCooldown=1 at [435, 803] (dist=10 <= 10!)
+        # Must kite strictly > 10 (to <= 424)
+        s = PlayerResponse.model_validate(
+            {
+                "roundId": "r-kite-cd1",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [{"id": "m1", "position": [425, 803], "facing": "left", "hp": 45, "dashCooldown": 0, "speed": 5}],
+                "enemy": [
+                    {"id": "e1", "position": [435, 803], "facing": "left", "hp": 100, "dashCooldown": 1, "equipment": {"boots": 1}}
+                ],
+            }
+        )
+        cmd = BotStrategy(explicit_center=(411, 411)).decide(s)
+        self.assertTrue(cmd.mice[0].path)
+        assert cmd.mice[0].path is not None
+        end_x = cmd.mice[0].path[-1][0]
+        self.assertGreater(abs(435 - end_x), 10)
+
+    def test_enemy_spawn_preban_immunity4_and_no_dash_through(self) -> None:
+        cells = [[x, y] for x in range(410, 435) for y in range(801, 806)]
+        strat = BotStrategy(explicit_center=(411, 411))
+        s = PlayerResponse.model_validate(
+            {
+                "roundId": "r-ban-imm4",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [{"id": "m1", "position": [415, 803], "facing": "right", "hp": 100, "dashCooldown": 0}],
+                "enemy": [
+                    {
+                        "id": "e_spawn",
+                        "position": [422, 803],
+                        "facing": "right",
+                        "hp": 100,
+                        "immunityTurns": 4,
+                        "walked": [[419, 803], [420, 803], [421, 803], [422, 803]],
+                    }
+                ],
+            }
+        )
+        strat.decide(s)
+        self.assertIn((419, 803), strat.world.blocked_spawn_cells)
+        self.assertIn((420, 803), strat.world.blocked_spawn_cells)
+        self.assertIn((421, 803), strat.world.blocked_spawn_cells)
+        self.assertNotIn((422, 803), strat.world.blocked_spawn_cells)
+
+        # Verify dash path never goes through banned spawn cell (419,803) along corridor
+        corridor = {(x, 803) for x in range(415, 425)}
+        res = find_dash_path(
+            start=(415, 803),
+            target_pos=(423, 803),
+            mouse_facing="right",
+            max_steps_before_target=8,
+            walkable=corridor,
+            blocked=strat.world.blocked_spawn_cells,
+            y_up_sign=-1,
+        )
+        self.assertIsNone(res)
+
+    def test_pack_cohesion_stall_march_full_speed_gt14_and_wave_reset(self) -> None:
+        # 1) Distance > 14: patrolling wolf takes full speed steps (5) without short 1-3 step jitter
+        cells = [[x, y] for x in range(395, 460) for y in range(801, 806)]
+        walls = [[x, 800] for x in range(395, 460)] + [[x, 806] for x in range(395, 460)]
+        strat = BotStrategy(explicit_center=(411, 411))
+        s_far = PlayerResponse.model_validate(
+            {
+                "roundId": "r-full-spd",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "walls": walls,
+                "mice": [{"id": "m1", "position": [415, 803], "facing": "right", "speed": 5, "hp": 100}],
+                "enemy": [{"id": "e_far", "position": [440, 803], "facing": "left", "hp": 100, "dashCooldown": 0}],
+            }
+        )
+        cmd_far = strat.decide(s_far)
+        self.assertEqual(len(cmd_far.mice[0].path or []), 5)
+
+        # 2) Wave reset when prev_alive == 0 -> curr_alive > 0 even reusing same UUIDs
+        strat.decide(PlayerResponse.model_validate({"roundId": "r-full-spd", "turnNo": 21, "size": [823, 823], "mice": []}))
+        s_respawn = PlayerResponse.model_validate(
+            {
+                "roundId": "r-full-spd",
+                "turnNo": 22,
+                "size": [823, 823],
+                "cells": cells,
+                "mice": [{"id": "m1", "position": [418, 803], "facing": "right", "speed": 5, "hp": 100}],
+            }
+        )
+        strat.decide(s_respawn)
+        self.assertEqual(strat._crippled_turns, 0)
+        self.assertEqual(strat.forced_march_until_turn, -1)
+
+        # 3) Stall forced march: oscillate pack_center < 15 cells over 7 turns -> activates forced_march_until_turn
+        strat_stall = BotStrategy(explicit_center=(411, 411))
+        for t in range(1, 10):
+            x_base = 420 if t % 2 == 0 else 422
+            st = PlayerResponse.model_validate(
+                {
+                    "roundId": "r-stall",
+                    "turnNo": t,
+                    "size": [823, 823],
+                    "cells": cells,
+                    "mice": [
+                        {"id": "m1", "position": [x_base, 803], "speed": 5, "hp": 100},
+                        {"id": "m2", "position": [x_base + 1, 803], "speed": 5, "hp": 100},
+                    ],
+                }
+            )
+            strat_stall.decide(st)
+        self.assertGreaterEqual(strat_stall.forced_march_until_turn, 8)
+
+    def test_loot_recall_calibration_equip_trap5_no_trap_events(self) -> None:
+        # 1) equip never serialized
+        cm = CommandMouse(id="m1", equip=["boots"])
+        self.assertNotIn("equip", cm.to_payload())
+
+        # 2) Loot ignores belt/coins, stops strictly on cheese/bag <= 5 steps
+        cells = [[x, y] for x in range(410, 435) for y in range(801, 806)]
+        s_loot = PlayerResponse.model_validate(
+            {
+                "roundId": "r-loot-filter",
+                "turnNo": 20,
+                "size": [823, 823],
+                "cells": cells,
+                "coins": [[417, 803]],
+                "belts": [[417, 802]],
+                "cheese": [[418, 803]],
+                "mice": [{"id": "m1", "position": [415, 803], "facing": "right", "hp": 100, "speed": 5, "pocket": {"coins": 0, "cheese": 0}}],
+            }
+        )
+        cmd_l = BotStrategy(explicit_center=(411, 411)).decide(s_loot)
+        self.assertEqual(cmd_l.mice[0].path[-1], [418, 803])
+
+        # 3) Recall calibration: 2 crippled mice (hp<=30, cheese==0, score=40<=50) recall after 2 turns, disabled if score > 50 / > 60
+        strat_rec = BotStrategy(explicit_center=(411, 411))
+        for t in (100, 101):
+            sr = PlayerResponse.model_validate(
+                {
+                    "roundId": "r-rec-cal",
+                    "turnNo": t,
+                    "size": [823, 823],
+                    "cells": [[20, 411], [21, 411]],
+                    "mice": [
+                        {"id": "m1", "position": [20, 411], "hp": 25, "pocket": {"cheese": 0}},
+                        {"id": "m2", "position": [21, 411], "hp": 30, "pocket": {"cheese": 0}},
+                    ],
+                }
+            )
+            cmd_r = strat_rec.decide(sr, turns_remaining_hint=100)
+            if t == 100:
+                strat_rec.estimated_score = 40
+        self.assertTrue(cmd_r.recall)
+
+        strat_hi = BotStrategy(explicit_center=(411, 411))
+        for t in (100, 101, 102):
+            sr_hi = PlayerResponse.model_validate(
+                {
+                    "roundId": "r-rec-hi",
+                    "turnNo": t,
+                    "size": [823, 823],
+                    "cells": [[20, 411], [21, 411]],
+                    "mice": [{"id": "m1", "position": [20, 411], "hp": 25, "pocket": {"cheese": 0}}],
+                }
+            )
+            cmd_hi = strat_hi.decide(sr_hi, turns_remaining_hint=100)
+            if t == 100:
+                strat_hi.estimated_score = 65
+        self.assertFalse(bool(cmd_hi.recall))
+
+        # 4) Without trapEvents: -75 HP ball classified as ball_hotspots (NOT hatch); hatch gets cooldown 5
+        world = WorldMemory()
+        world.update(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-no-tev",
+                    "turnNo": 10,
+                    "cells": [[x, 10] for x in range(10, 20)],
+                    "mice": [
+                        {"id": "m1", "position": [10, 10], "hp": 100},
+                        {"id": "m2", "position": [10, 10], "hp": 100},
+                    ],
+                }
+            )
+        )
+        world.record_sent_commands({"m1": [(11, 10), (12, 10)], "m2": [(13, 10), (14, 10)]}, turn_no=10)
+        world.update(
+            PlayerResponse.model_validate(
+                {
+                    "roundId": "r-no-tev",
+                    "turnNo": 11,
+                    "cells": [[x, 10] for x in range(10, 20)],
+                    "mice": [
+                        {"id": "m1", "position": [12, 10], "hp": 25},
+                        {"id": "m2", "position": [14, 10], "hp": 50},
+                    ],
+                    "moves": [
+                        {"mouseId": "m1", "action": "move", "steps": 2, "reason": "trap", "position": [12, 10]},
+                        {"mouseId": "m2", "action": "move", "steps": 2, "reason": "trap", "position": [14, 10]},
+                    ],
+                }
+            )
+        )
+        self.assertIn((12, 10), world.ball_hotspots)
+        self.assertNotIn((12, 10), world.known_traps)
+        self.assertIn((14, 10), world.known_traps)
+        self.assertEqual(world.hidden_traps[(14, 10)].reactivate_turn, 16)
 
 
 if __name__ == "__main__":
