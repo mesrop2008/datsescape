@@ -146,6 +146,124 @@ class HuntTests(unittest.TestCase):
         board = HuntMap(bot.world, state, time.monotonic()+1)
         self.assertEqual(board.threats["0"]["right"], 0)
 
+    def test_protected_attacker_can_finish_but_protected_target_cannot_be_hit(self):
+        attacker = mouse(0, 50, 50, immunityTurns=5)
+        self.assertEqual(self.actions([attacker], [enemy(hp=50)])[0].target, "e")
+        self.assertIsNone(self.actions([attacker], [enemy(hp=50, immunityTurns=1)])[0].target)
+        attacker["dashCooldown"] = 1
+        self.assertIsNone(self.actions([attacker], [enemy(hp=50)])[0].target)
+
+    def test_preserve_immunity_when_unprotected_finisher_is_available(self):
+        mice = [mouse(0, 53, 50, immunityTurns=7), mouse(1, 50, 50)]
+        hits = [c.id for c in self.actions(mice, [enemy(hp=50)]) if c.target]
+        self.assertEqual(hits, ["1"])
+
+    def test_isolated_healthy_mouse_must_not_pull_pack_away(self):
+        # The isolated member sorts first on HP and ID, but has no support.
+        mice = [mouse(0, 70, 50), mouse(1, 42, 50, hp=90), mouse(2, 43, 50, hp=80)]
+        bot = HuntStrategy()
+        self.assertEqual(bot.packs(arena(mice))[0][0].id, "1")
+
+    def test_low_hp_breaks_contact_before_enemy_cooldown_expires(self):
+        mice = [mouse(0, 55, 50, hp=20, dashCooldown=2)]
+        foe = enemy(49, 50, dashCooldown=1, immunityTurns=4)
+        cmd = self.actions(mice, [foe])[0]
+        self.assertTrue(cmd.path)
+        x, y = cmd.path[-1]
+        self.assertGreater(abs(x-49) + abs(y-50), 12)
+
+    def test_poll_delay_compensates_transit_only(self):
+        from src.runner import _next_poll_delay
+        self.assertAlmostEqual(_next_poll_delay(1, 240, 0), .905)
+        self.assertAlmostEqual(_next_poll_delay(1, 240, 240), 1.025)
+        self.assertAlmostEqual(_next_poll_delay(.01, 850, 0), .04)
+
+
+    def test_wave_uses_single_exit_even_when_fighters_wait_outside(self):
+        room = [(x, y) for x in range(49, 52) for y in range(49, 52)] + [(50, 52)]
+        cells = room + [(x, y) for x in range(45, 56) for y in range(53, 60)]
+        walls = [(48, 50), (52, 50), (50, 48), (49, 52), (51, 52)]
+        mice = [mouse(i, x, y) for i, (x, y) in enumerate(room[3:])]
+        bot = HuntStrategy()
+        first = bot.decide(arena(mice, cells=room, walls=walls))
+        probes = [a for a in first.mice if a.path]
+        self.assertEqual([(a.id, a.path) for a in probes], [("6", [[50, 53]])])
+        self.assertTrue(all(a.path or a.facing == "down" for a in first.mice))
+
+        # With sight beyond the door, neither a tempting target nor
+        # a teammate crossing first should keep anyone in the room.
+        mice[6]["position"] = [50, 53]
+        cmd = bot.decide(arena(mice, [enemy(48, 54, hp=20)], cells=cells, walls=walls, turn=2))
+        self.assertEqual(len(cmd.mice), 7)
+        self.assertTrue(all(a.path and not a.target and a.path[-1][1] > 53 for a in cmd.mice))
+        self.assertEqual(len({tuple(a.path[-1]) for a in cmd.mice}), 7)
+        self.assertTrue(all(len(a.path) <= 8 for a in cmd.mice))
+
+    def test_reentry_denied_does_not_seal_exit_for_rest_of_wave(self):
+        w = HuntStrategy().world
+        w.update(arena([mouse(0, 50, 50), mouse(1, 50, 49)]))
+        w.record_sent_commands({"0": [(50, 51), (50, 52), (50, 53)]}, 1)
+        w.update(arena([mouse(0, 50, 53, immunityTurns=7), mouse(1, 50, 49)], turn=2,
+                       moves=[dict(mouseId="0", action="move", completed=True, steps=3)]))
+        w.record_sent_commands({"0": [(50, 52)]}, 2)
+        w.update(arena([mouse(0, 50, 53, immunityTurns=6), mouse(1, 50, 49)], turn=3,
+                       moves=[dict(mouseId="0", action="move", reason="spawn", steps=0)]))
+        self.assertIn((50, 52), w.current_wave_spawn_cells)
+        self.assertIn((50, 52), w.walkable_cells)
+        self.assertNotIn((50, 52), w.blocked_spawn_cells)
+        w.record_sent_commands({"0": [(51, 53)]}, 3)
+        w.update(arena([mouse(0, 50, 53, immunityTurns=5), mouse(1, 50, 49)], turn=4,
+                       moves=[dict(mouseId="0", action="move", reason="spawn", steps=0)]))
+        self.assertIn((51, 53), w.blocked_spawn_cells)
+
+    def test_cover_turn_with_second_direction_if_no_other_kill(self):
+        mice = [mouse(0, 50, 50), mouse(1, 55, 45, "down")]
+        cmd = self.actions(mice, [enemy(hp=50)])
+        # 50 back damage becomes 20 on a turn. Add a 30-point side hit.
+        self.assertEqual([a.target for a in cmd], ["e", "e"])
+        self.assertEqual({tuple(a.path[-2]) for a in cmd}, {(54, 50), (55, 49)})
+
+    def test_escape_dash_needs_a_safe_target_on_cooldown(self):
+        hurt = mouse(0, 50, 50, hp=20)
+        threat = enemy(46, 50, dashCooldown=0)
+        mark = mouse("far", 61, 50, hp=100, dashCooldown=2, seenBy=["0"])
+        self.assertEqual(self.actions([hurt], [threat, mark])[0].target, "far")
+        mark["dashCooldown"] = 1
+        self.assertIsNone(self.actions([hurt], [threat, mark])[0].target)
+        mark["dashCooldown"] = 2
+        self.assertIsNone(self.actions([hurt], [mark])[0].target)
+
+    def test_do_not_spend_dash_on_spawn_decay(self):
+        bot = HuntStrategy()
+        hunter = mouse(0, 50, 50)
+        bot.decide(arena([hunter], [enemy(hp=30, seenBy=[])]))
+        cmd = bot.decide(arena([hunter], [enemy(hp=20)], turn=2))
+        self.assertFalse(any(c.target for c in cmd.mice))
+        cmd = bot.decide(arena([hunter], [enemy(56, hp=20)], turn=3))
+        self.assertEqual(cmd.mice[0].target, "e")
+
+    def test_projected_side_hit_triggers_early_withdrawal(self):
+        # The mouse has 60 HP now but only 30 after the side hit.
+        mice = [mouse(0, 50, 50, "up", hp=60), mouse(1, 50, 49), mouse(2, 50, 51)]
+        actions = self.actions(mice, [enemy(45, 50, dashCooldown=0)])
+        hurt = next(a for a in actions if a.id == "0")
+        x, y = hurt.path[-1]
+        self.assertGreater(abs(x-45) + abs(y-50), 12)
+
+    def test_pick_target_on_cooldown_over_one_that_can_dash_away(self):
+        ready = enemy(53, 50, hp=20, dashCooldown=0)
+        cooling = mouse("cooling", 56, 49, hp=20, dashCooldown=2, seenBy=["0"])
+        self.assertEqual(self.actions([mouse(0, 50, 50)], [ready, cooling])[0].target, "cooling")
+
+    def test_two_turn_attack_requires_healthy_backup_and_quiet_landing(self):
+        mice = [mouse(0, 50, 49), mouse(1, 50, 51), mouse(2, 55, 45, "down")]
+        cmd = self.actions(mice, [enemy()])
+        self.assertIn(sum(bool(a.target) for a in cmd), (1, 2))
+        self.assertFalse(any(a.target for a in self.actions(mice, [enemy(dashCooldown=1)])))
+        for m in mice:
+            m["hp"] = 20
+        self.assertFalse(any(a.target for a in self.actions(mice, [enemy()])))
+
     def test_seven_vs_ten_budget(self):
         bot = HuntStrategy()
         mice = [mouse(i, 48+i, 50, FACINGS[i%4]) for i in range(7)]
@@ -235,3 +353,45 @@ class HuntTests(unittest.TestCase):
         for t in (10, 11, 12):
             res_r3 = bot_r3.decide(arena([mouse(i, 50 + i, 50, hp=20) for i in range(3)], [], turn=t), turns_remaining_hint=100)
             self.assertFalse(bool(res_r3.recall))
+
+    def test_healthy_mouse_moves_instead_of_turning_and_kills_past_two_counters(self):
+        # 1) 100-HP mouse with single 50-HP backstab threat does not freeze in facing-only reflex
+        foe_behind = enemy(47, 50, facing="right", dashCooldown=0, seenBy=[])
+        healthy = mouse(0, 50, 50, "right", hp=100, dashCooldown=3)
+        cmd = self.actions([healthy], [foe_behind])[0]
+        self.assertIsNone(cmd.facing)
+        self.assertTrue(bool(cmd.path))
+
+        # 2) 100-HP mouse is not blocked from killing a 50-HP target by 2 nearby counters
+        target_foe = enemy(54, 50, hp=50, pocket={"coins": 0})
+        g1 = mouse("g1", 61, 48, "down", hp=100, dashCooldown=0)
+        g2 = mouse("g2", 61, 52, "up", hp=100, dashCooldown=0)
+        attacker = mouse(0, 50, 50, "right", hp=100)
+        hits = [c for c in self.actions([attacker], [target_foe, g1, g2]) if c.target]
+        self.assertEqual([c.target for c in hits], ["e"])
+
+    def test_straggler_regroups_full_speed_and_pack_keeps_majority_point(self):
+        # 5 mice clustered at x=45..47, 1 lone mouse far away at x=68 (merged 6-mouse pack)
+        mice6 = [
+            mouse("straggler", 68, 50, hp=100),
+            mouse("c0", 45, 50, hp=100),
+            mouse("c1", 46, 50, hp=80),
+            mouse("c2", 45, 51, hp=80),
+            mouse("c3", 46, 51, hp=80),
+            mouse("c4", 47, 50, hp=80),
+        ]
+        bot = HuntStrategy()
+        cmd = bot.decide(arena(mice6))
+        self.assertEqual(bot.roles["c0"], "POINT")
+        strag_cmd = next(c for c in cmd.mice if c.id == "straggler")
+        self.assertIsNotNone(strag_cmd.path)
+        self.assertGreaterEqual(len(strag_cmd.path), 4)
+        self.assertLess(strag_cmd.path[-1][0], 65)
+
+    def test_follower_advances_multiple_steps_across_unverified_floor_in_combat(self):
+        mice = [mouse(0, 40, 50, hp=100), mouse(1, 40, 51, hp=100)]
+        foe = enemy(56, 51, hp=100, dashCooldown=3, seenBy=["0", "1"])
+        cmd = self.actions(mice, [foe])
+        follower = next(c for c in cmd if c.id == "1")
+        self.assertIsNotNone(follower.path)
+        self.assertGreaterEqual(len(follower.path), 5)

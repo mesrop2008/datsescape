@@ -13,7 +13,7 @@ import httpx
 
 from .client import ApiError, GameApiClient
 from .config import Settings
-from .delivery import DeliveryStrategy
+from .hunt import HuntStrategy
 from .models import CommandPlayer, PlayerResponse, RoundInfo
 from .strategy import BotStrategy
 
@@ -22,6 +22,13 @@ logger = logging.getLogger("datsescape")
 
 def _safe_filename(name: str) -> str:
     return "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in name)
+
+
+def _next_poll_delay(remaining: float, arena_ms: float, limit_ms: float) -> float:
+    # nextTurnIn is sampled server-side. Discount part of the return trip,
+    # never the time spent waiting for our local rate limiter.
+    transit = min(0.300, max(0.0, arena_ms - limit_ms) / 2000)
+    return max(0.04, min(remaining + 0.025 - transit, 1.55))
 
 
 def _estimate_turns_left(
@@ -111,7 +118,7 @@ class BotRunner:
         self.strategy = (
             BotStrategy(settings.total_turns, settings.center, enable_ring_runner=True)
             if settings.enable_ring_runner
-            else DeliveryStrategy(settings.total_turns, settings.center)
+            else HuntStrategy(settings.total_turns, settings.center)
         )
         self.turn_logger = JsonlRoundLogger(settings.log_dir)
         self._last_turn_key: Optional[tuple[str, int]] = None
@@ -123,6 +130,9 @@ class BotRunner:
         self._prev_coins_by_id: dict[str, int] = {}
         self._est_evac_points: int = 0
         self._evac_count: int = 0
+        self._dash_count = 0
+        self._vanished_targets = 0
+        self._last_targets: dict[str, tuple[str, tuple[int, int]]] = {}
         self._pending_invalid_log_check: bool = False
         self._last_api_logs_fetch_at: float = 0.0
         self._seen_api_log_keys: set[tuple[str, str]] = set()
@@ -179,6 +189,24 @@ class BotRunner:
             )
         if len(self._seen_api_log_keys) > 600:
             self._seen_api_log_keys = set(list(self._seen_api_log_keys)[-300:])
+
+    def _track_combat(self, state: PlayerResponse, cmd: CommandPlayer) -> None:
+        # The arena does not return the scoreboard. Count observations only.
+        if self._tracked_round_id != state.roundId:
+            self._dash_count = self._vanished_targets = 0
+        finished = {mv.mouseId for mv in state.moves
+                    if mv.action == "dash" and mv.completed and not mv.reason}
+        self._dash_count += len(finished)
+        if finished and self._last_turn_key == (state.roundId, state.turnNo - 1):
+            visible_ids = {e.id for e in state.enemy}
+            visible_cells = set(map(tuple, state.cells))
+            # Disappearance can also mean the target dashed away. Never
+            # credit points locally, and count a coordinated volley once.
+            self._vanished_targets += len({
+                target for mid, (target, pos) in self._last_targets.items()
+                if mid in finished and target not in visible_ids and pos in visible_cells
+            })
+        self._last_targets = {a.id: (a.target, tuple(a.path[-1])) for a in cmd.mice if a.target and a.path}
 
     def run_once(self) -> bool:
         """Execute a single turn check + move cycle. Returns True if a move was submitted."""
@@ -287,6 +315,7 @@ class BotRunner:
 
         limit_ms = arena_limit_ms + move_limit_ms
         elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self._track_combat(state, cmd)
         self._last_turn_key = turn_key
         self.turn_logger.write_turn(
             raw_arena,
@@ -319,7 +348,7 @@ class BotRunner:
         self._prev_coins_by_id = {m.id: m.pocket.coins for m in state.mice}
 
         logger.info(
-            "round=%s turn=%d mice=%d enemies=%d coinsHeld=%d evacs=%d estPts=%d nextTurnIn=%.2fs arena=%.0fms plan=%.0fms move=%.0fms limit=%.0fms calc=%.0fms",
+            "round=%s turn=%d mice=%d enemies=%d coinsHeld=%d evacs=%d evacGross=%d dashesCompleted=%d targetsGone=%d nextTurnIn=%.2fs arena=%.0fms plan=%.0fms move=%.0fms limit=%.0fms calc=%.0fms",
             state.roundId,
             state.turnNo,
             len(state.mice),
@@ -327,6 +356,8 @@ class BotRunner:
             coins_carried,
             self._evac_count,
             self._est_evac_points,
+            self._dash_count,
+            self._vanished_targets,
             state.nextTurnIn,
             arena_ms,
             plan_ms,
@@ -347,7 +378,12 @@ class BotRunner:
         # Wake slightly AFTER turn rollover to avoid premature stale GETs that waste rate-limit slots.
         remaining_in_turn = state.nextTurnIn - (time.monotonic() - arena_received_at)
         if state.nextTurnIn > 0.0:
-            wait_for = max(0.04, min(remaining_in_turn + 0.025, 1.55))
+            # A slow handshake may inflate GET time. Bound the compensation
+            # using the move round trip on the established connection.
+            rtt = arena_ms - arena_limit_ms
+            if move_ms > 0:
+                rtt = min(rtt, max(240.0, move_ms - move_limit_ms))
+            wait_for = _next_poll_delay(remaining_in_turn, rtt, 0.0)
         else:
             wait_for = 0.25
         time.sleep(wait_for)

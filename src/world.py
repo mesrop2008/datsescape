@@ -387,7 +387,13 @@ class WorldMemory:
                             self.border_cells.add(blocked_cell)
                             newly_blocked_static.add(blocked_cell)
                     elif mv.reason == "spawn":
-                        if blocked_cell not in self.blocked_spawn_cells:
+                        # Re-entry is forbidden even while the rest of the wave
+                        # can still walk OUT through this same doorway.
+                        if (mv.mouseId in self.left_spawn_mice and self.spawn_anchors
+                                and manhattan(blocked_cell, self.spawn_anchors[-1]) <= 6
+                                and blocked_cell in self.visited_cells):
+                            self.current_wave_spawn_cells.add(blocked_cell)
+                        elif blocked_cell not in self.blocked_spawn_cells:
                             self.blocked_spawn_cells.add(blocked_cell)
                             newly_blocked_static.add(blocked_cell)
                         self._purge_loot_at(blocked_cell)

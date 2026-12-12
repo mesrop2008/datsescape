@@ -9,6 +9,7 @@ from src.config import Settings
 from src.delivery import DeliveryStrategy, TurnMap, neighbors
 from src.models import EnemyMouse, Mouse, PlayerResponse
 from src.runner import BotRunner
+from src.hunt import HuntStrategy
 from src.world import manhattan
 
 
@@ -128,7 +129,7 @@ class TestDelivery(unittest.TestCase):
         client.send_move.return_value = 200, Mock(errors=[])
         with patch("src.runner.JsonlRoundLogger"), patch("src.runner.time.sleep"):
             runner = BotRunner(Settings(token="test", base_url="http://localhost"), client=client)
-            self.assertIsInstance(runner.strategy, DeliveryStrategy)
+            self.assertIsInstance(runner.strategy, HuntStrategy)
             runner._tracked_round_id = state.roundId
             runner._prev_coins_by_id = {"courier": 3}
             runner.run_once()
